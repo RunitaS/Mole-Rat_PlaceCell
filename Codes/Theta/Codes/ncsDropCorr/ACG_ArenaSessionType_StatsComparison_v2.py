@@ -174,7 +174,7 @@ ROOT_DIR = r'X:\NMR_group_data\Runita\Analysis\Thesis\Corr_Data_SpkQltyFilt\Spik
 # (The 5 Nov v8_NoiseCleaning run of the same format was moved to
 #  ROOT_DIR\Results\ACG\ACG_theta_continuity_BroadBandFitting_NcsDropCorr_NoiseCleaned.)
 ACG_RUN_DIR = os.path.join(ROOT_DIR, 'Results', 'ACG',
-                           'ACG_theta_continuity_Fin_DeltaThetaFilt')
+                           'ACG_theta_continuity_Fin_MobCorr')
 INPUT_CSV   = os.path.join(ACG_RUN_DIR, 'acg_theta_continuity_epochs.csv')
 ACG_META_CSV = os.path.join(ACG_RUN_DIR, 'meta', 'run_metadata.csv')
 

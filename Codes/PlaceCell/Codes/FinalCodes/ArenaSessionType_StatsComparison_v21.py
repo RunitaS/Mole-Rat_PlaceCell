@@ -100,6 +100,18 @@ Metrics compared (all restricted to place_cell == True):
                         p-type if final_speed_score > 0, n-type if < 0. Cells
                         with speed_cell False / 'not tested' are non-speed.
     - mean_fr          Mean firing rate ('Extra' sheets; histogram Hist_Full_mean_fr.png)
+    - mean_fr_x_area   (4 Dec 2026) mean_fr x area covered in the session
+                        (Hz x cm^2; 'Extra' sheets, box plot
+                        Full_mean_fr_x_area.png next to Full_mean_fr.png,
+                        histogram, wall-distance tests). AREA_NORM_FR_MODE =
+                        'divide' gives mean_fr_per_area = mean_fr / area
+                        instead (the first version). Covered area = number
+                        of valid ratemap bins (PlaceFields total_occupied_bins,
+                        the same for every cell of a session) x the area of one
+                        bin: 2-D maps 2 x 2 cm = 4 cm^2; Circle (angular bins)
+                        2 cm of arc x track_width_cm, as for its field area_cm2.
+                        Time spent per bin is not used. Off with
+                        INCLUDE_AREA_NORM_FR.
     - infield_mean_fr  (V20) Within-field mean firing rate: spikes while the
                         animal was inside any of the cell's place fields / time
                         spent inside them, pooled over all of its fields, moving
@@ -146,6 +158,23 @@ Metrics compared (all restricted to place_cell == True):
     of almost every Circle field is ~4 cm and its width ratio mostly reflects
     its length. Per-field linearization columns (fld_lin_*: status, cut,
     2-D bins, ratemap check) are written to FIELD_SHAPE_EXCEL too.
+    Elongation along the field's curved centre line (3 Dec 2026;
+    PlaceFieldShape_Utils.field_elongation, same 2-D bins, firing rates not
+    used; bins as squares). A straight line cannot follow an arc-shaped field
+    (along the wall of the round arena), so every line stays inside the field:
+    - fld_cmax_len_cm    Length of the field's centre line: from one end of the
+                          field to the other (the two points farthest apart
+                          along paths inside the field), keeping as far from
+                          the field's edges as possible, smoothed (1 bin)
+    - fld_cmin_len_cm    Mean of the three cross-sections perpendicular to the
+                          centre line at 1/4, 1/2 and 3/4 of its length; each
+                          is the continuous piece of field it crosses at the
+                          centre line (it stops at the first gap)
+    - fld_elongation_ratio  fld_cmax_len_cm / fld_cmin_len_cm (a disc of bins
+                          ~1.15, a square 1.50, an n x 1 row of bins ~n)
+    fld_cline_straightness (end-to-end distance / centre-line length; 1 =
+    straight) is saved but not tested. Standalone re-run of these three only:
+    StndAln_Elongation_StatsComparison.py (plots in OUTPUT_DIR\\Elongation).
 
   Proportions: place-cell yield, theta modulation, coherence shuffle
   significance, split-half stability significance, speed cells, and the
@@ -360,7 +389,11 @@ Each field is outlined and gets its max-width line (white) and min-width
 line (black), as long as fld_max_width / fld_min_width and on the same axes
 (PlaceFieldShape_Utils.field_width_lines), plus the two dashed parallel lines
 that enclose the field at the min width; the widths, ratio and axis angle are
-listed in the title. FD_FIELDS_EXCEL is used for these figures only.
+listed in the title. Also (3 Dec 2026) the field's curved centre line
+(magenta) and its three cross-sections at 1/4, 1/2, 3/4 of its length (thin
+dashed magenta), with the lengths and elongation ratio in the title. FD_FIELDS_EXCEL is used for these figures only.
+FD_SAVE_ROOT = None saves them next to the .ntt (as above); a folder instead
+saves them as <FD_SAVE_ROOT>\\<session>\\<unit>_field_dimensions.png.
 
 Box-plot points: each point (one unit in one session; for field shape, one
 field) is filled with its group's hue, darker for a higher spatial
@@ -564,6 +597,9 @@ FD_FIELDS_EXCEL = os.path.join(TS_PLACE_CELL_FOLDER, 'All_TT_PlaceChar_SiSkaggsA
 # PlaceCell_Main_v22's ratemap folder, pc.RATEMAPS_SUBDIR).
 FD_PLACE_CELL_FOLDER = TS_PLACE_CELL_FOLDER
 FIELD_DIM_SUBDIR     = 'field_dimensions'
+# None: figures in <session>\FIELD_DIM_SUBDIR next to the .ntt; a folder: in
+# <FD_SAVE_ROOT>\<session>\ instead (StndAln_Elongation_StatsComparison.py).
+FD_SAVE_ROOT         = None
 FD_MAX_WORKERS       = pc.MAX_WORKERS
 # Arenas whose cells get a figure (None = every arena; e.g. ['Circle'] for the
 # linearized Circle-track figures only).
@@ -631,6 +667,31 @@ _INFIELD_SOURCES = ('auto', 'excel', 'rebuild')
 if INFIELD_RATE_SOURCE not in _INFIELD_SOURCES:
     raise ValueError(f"INFIELD_RATE_SOURCE must be one of {_INFIELD_SOURCES}, "
                      f"got {INFIELD_RATE_SOURCE!r}")
+
+# ── Mean firing rate per covered area (4 Dec 2026) ──────────────────────────
+
+# True: mean_fr combined with the area covered in the session (AREA_NORM_FR_COL) is
+# compared like mean_fr (EXTRA_FULL_METRICS: box plot, histogram, 'Extra' sheets,
+# wall distance). Covered area (cm^2) = valid ratemap bins (PlaceFields
+# total_occupied_bins) x the area of one bin: pc.target_bin_cm^2 on 2-D maps,
+# pc.target_bin_cm x track_width_cm on the Circle's angular bins. Dwell time per
+# bin is not used.
+#   'multiply': mean_fr x area (default since 4 Dec 2026; with even occupancy = the
+#               rate summed over the covered bins x bin area, so a larger arena does
+#               not dilute it)
+#   'divide'  : mean_fr / area (first version; smaller for larger arenas)
+INCLUDE_AREA_NORM_FR  = True
+AREA_NORM_FR_MODE     = 'multiply'
+AREA_NORM_FR_UNIT_CM2 = 1            # area unit in cm^2 (1 = cm^2, 1e4 = m^2)
+_AREA_UNIT_NAME = {1: 'cm²', 1e4: 'm²'}.get(AREA_NORM_FR_UNIT_CM2, f'{AREA_NORM_FR_UNIT_CM2:g} cm²')
+if AREA_NORM_FR_MODE == 'multiply':
+    AREA_NORM_FR_COL   = 'mean_fr_x_area'
+    AREA_NORM_FR_LABEL = f'Mean firing rate × covered area (Hz × {_AREA_UNIT_NAME})'
+elif AREA_NORM_FR_MODE == 'divide':
+    AREA_NORM_FR_COL   = 'mean_fr_per_area'
+    AREA_NORM_FR_LABEL = f'Mean firing rate / covered area (Hz per {_AREA_UNIT_NAME})'
+else:
+    raise ValueError(f"AREA_NORM_FR_MODE must be 'multiply' or 'divide', got {AREA_NORM_FR_MODE!r}")
 
 # ── Multi-peak fields (merged from PlaceCell_MultiPeak_KDE_v2.py) ───────────
 
@@ -885,7 +946,12 @@ FIELD_SHAPE_METRICS = {
     'fld_axis_angle_deg': 'Angle between max- and min-width axes (deg)',
     'fld_width_ratio':    'Place-field width ratio (max / min)',
     'fld_mean_width_cm':  'Mean place-field width (cm)',
+    # Elongation along the curved centre line (3 Dec 2026; PlaceFieldShape_Utils.field_elongation).
+    'fld_cmax_len_cm':      'Place-field length along its centre line (cm)',
+    'fld_cmin_len_cm':      'Place-field cross-section (cm; mean of 3 along the centre line)',
+    'fld_elongation_ratio': 'Place-field elongation ratio (centre-line length / cross-section)',
 }
+ELONGATION_METRICS = ['fld_cmax_len_cm', 'fld_cmin_len_cm', 'fld_elongation_ratio']
 
 # Stability score is also compared within each stability type (split-half
 # significance, stability_p_value <= ALPHA, and the sign of the score); one
@@ -902,6 +968,8 @@ HIST_STABILITY_TYPES = ['SigPos']
 # Extra continuous metric generated by the characterization pipeline but not
 # covered by FULL_METRICS above.
 EXTRA_FULL_METRICS = {'mean_fr': 'Mean firing rate'}
+if INCLUDE_AREA_NORM_FR:
+    EXTRA_FULL_METRICS[AREA_NORM_FR_COL] = AREA_NORM_FR_LABEL
 
 # Place-cell yield uses every recorded unit (place_cell True/False/None), not
 # just confirmed place cells.
@@ -1156,7 +1224,7 @@ def load_sheets():
     full   = pd.read_excel(INPUT_EXCEL, sheet_name='Full')
     fields = add_all_field_shapes(full, pd.read_excel(INPUT_EXCEL, sheet_name='PlaceFields'))
     pfs.save_shape_columns(INPUT_EXCEL, FIELD_SHAPE_EXCEL, fields,
-                           columns=pfs.SHAPE_COLUMNS
+                           columns=pfs.ALL_SHAPE_COLUMNS
                            + (CIRCLE_LIN_COLUMNS if CIRCLE_LIN_FIELD_SHAPE else []))
     print(f'Place-field shape columns saved to {FIELD_SHAPE_EXCEL}')
     return full, fields
@@ -1216,7 +1284,7 @@ def build_field_shape_df(full: pd.DataFrame, fields: pd.DataFrame) -> pd.DataFra
     Fields with no shape (Circle fields that could not be linearized, or all
     Circle fields with CIRCLE_LIN_FIELD_SHAPE = False) are dropped."""
     place_cells = full[full['place_cell'].apply(_to_bool)][['session', 'unit']].drop_duplicates()
-    df = fields[['session', 'unit', 'field_number', 'arena_type'] + pfs.SHAPE_COLUMNS].merge(
+    df = fields[['session', 'unit', 'field_number', 'arena_type'] + pfs.ALL_SHAPE_COLUMNS].merge(
         place_cells, on=['session', 'unit'], how='inner')
     no_shape = df['fld_max_width_cm'].isna()
     print(f'\nField shape: {int((~no_shape).sum())} place field(s) with a shape '
@@ -3124,15 +3192,21 @@ def run_circle_linearization(full: pd.DataFrame, fields: pd.DataFrame,
     return lin
 
 
-def add_all_field_shapes(full: pd.DataFrame, fields: pd.DataFrame) -> pd.DataFrame:
+def add_all_field_shapes(full: pd.DataFrame, fields: pd.DataFrame,
+                         lin: pd.DataFrame | None = None) -> pd.DataFrame:
     """`fields` ('PlaceFields') with the shape columns (PlaceFieldShape_Utils)
     of every field: 2-D arenas from 'bin_coords', Circle fields of place cells
     from their linearized 2-D bins (run_circle_linearization; with
-    CIRCLE_LIN_FIELD_SHAPE = False they stay NaN), plus CIRCLE_LIN_COLUMNS."""
+    CIRCLE_LIN_FIELD_SHAPE = False they stay NaN), plus CIRCLE_LIN_COLUMNS.
+    `lin`: a saved linearization table (session, unit, field_number +
+    CIRCLE_LIN_COLUMNS, e.g. from FIELD_SHAPE_EXCEL) used instead of
+    rebuilding it."""
     if not CIRCLE_LIN_FIELD_SHAPE:
         return pfs.add_field_shape(fields)
     keys = ['session', 'unit', 'field_number']
-    lin = run_circle_linearization(full, fields).drop_duplicates(keys)
+    if lin is None:
+        lin = run_circle_linearization(full, fields)
+    lin = lin.drop_duplicates(keys).astype({'field_number': int})
     m = fields[keys].astype({'field_number': int}).merge(lin, on=keys, how='left')
     m.index = fields.index
     use = m['fld_lin_status'] == 'ok'
@@ -3151,6 +3225,55 @@ _FD_LINE_STYLES = {   # (label, line colour, outline colour)
     'max': ('max width', 'white', 'black'),
     'min': ('min width', 'black', 'white'),
 }
+_FD_ELONG_COLOR = 'magenta'   # curved centre line and its 3 cross-sections
+
+
+def _fd_draw_elongation(ax, bin_coords, bin_cm: float) -> dict:
+    """Draw a field's curved centre line (magenta, ends marked) and its three
+    cross-sections at 1/4, 1/2, 3/4 of its length (thin dashed magenta) on
+    `ax` (cm); returns PlaceFieldShape_Utils.field_elongation."""
+    el = pfs.field_elongation(bin_coords)
+    if el['path'] is None:
+        return el
+    stroke = [path_effects.withStroke(linewidth=3.0, foreground='black')]
+    for seg in el['orth_segs']:
+        if seg is not None:
+            xy = seg * bin_cm
+            ax.plot(xy[:, 0], xy[:, 1], color=_FD_ELONG_COLOR, linewidth=1.3,
+                    linestyle=(0, (3, 1.5)), zorder=4.5, clip_on=False, path_effects=stroke)
+    xy = el['path'] * bin_cm
+    ax.plot(xy[:, 0], xy[:, 1], color=_FD_ELONG_COLOR, linewidth=2.0, solid_capstyle='butt',
+            zorder=4.6, clip_on=False,
+            path_effects=[path_effects.withStroke(linewidth=4.0, foreground='black')])
+    ax.plot(xy[[0, -1], 0], xy[[0, -1], 1], linestyle='none', marker='o', markersize=4,
+            color=_FD_ELONG_COLOR, markeredgecolor='black', markeredgewidth=0.8,
+            zorder=4.8, clip_on=False)
+    return el
+
+
+def _fd_elongation_text(el: dict, bin_cm: float) -> str:
+    if el['path'] is None:
+        return 'elongation n/a'
+    o = el['orth_lens'] * bin_cm
+    return (f'centre line {el["max_len"] * bin_cm:.1f} cm (straightness {el["straightness"]:.2f}), '
+            f'cross-sections {o[0]:.1f} / {o[1]:.1f} / {o[2]:.1f} cm (mean {el["min_len"] * bin_cm:.1f}), '
+            f'elongation {el["ratio"]:.2f}'
+            + (f', centre line in the largest of {el["n_pieces"]} pieces' if el['n_pieces'] > 1 else ''))
+
+
+def _fd_elongation_handles() -> list:
+    return [Line2D([], [], color=_FD_ELONG_COLOR, linewidth=2.0, marker='o', markersize=4,
+                   markeredgecolor='black', markeredgewidth=0.8, label='centre line (field length)',
+                   path_effects=[path_effects.withStroke(linewidth=4.0, foreground='black')]),
+            Line2D([], [], color=_FD_ELONG_COLOR, linewidth=1.3, linestyle=(0, (3, 1.5)),
+                   label='cross-sections at 1/4, 1/2, 3/4',
+                   path_effects=[path_effects.withStroke(linewidth=3.0, foreground='black')])]
+
+
+def _fd_save_dir(dirpath: str, session: str) -> str:
+    """<session>\\FIELD_DIM_SUBDIR next to the .ntt, or <FD_SAVE_ROOT>\\<session>."""
+    return (os.path.join(dirpath, FIELD_DIM_SUBDIR) if FD_SAVE_ROOT is None
+            else os.path.join(FD_SAVE_ROOT, session))
 
 
 def _fd_run_cell(args) -> bool:
@@ -3208,7 +3331,7 @@ def _fd_run_cell(args) -> bool:
 
     aspect = n_by / n_bx
     fig_w  = 14.0 if aspect < 0.5 else 9.0
-    n_text = 2 + len(cell_fields) + bool(mismatch)
+    n_text = 3 + 2 * len(cell_fields) + bool(mismatch)
     fig = Figure(figsize=(fig_w, fig_w * 0.85 * aspect + 1.2 + 0.25 * n_text))
     FigureCanvasAgg(fig)
     ax = fig.add_subplot(1, 1, 1)
@@ -3247,9 +3370,11 @@ def _fd_run_cell(args) -> bool:
                     fontweight='bold', zorder=5, ha='left' if off[0] >= 0 else 'right',
                     va='bottom' if off[1] >= 0 else 'top',
                     bbox=dict(boxstyle='round,pad=0.2', fc='white', ec='black', alpha=0.8))
+        el = _fd_draw_elongation(ax, f['bin_coords'], bin_cm)
         lines.append(f'F{fn}: max {f["fld_max_width_cm"]:.1f} cm, min {f["fld_min_width_cm"]:.1f} cm, '
                      f'ratio {f["fld_width_ratio"]:.2f}, axes {f["fld_axis_angle_deg"]:.0f} deg apart, '
                      f'{int(f["n_bins"])} bins, peak {f["peak_fr_hz"]:.2f} Hz')
+        lines.append(f'      {_fd_elongation_text(el, bin_cm)}')
 
     ax.set_xlim(extent[0], extent[1])
     ax.set_ylim(extent[2], extent[3])
@@ -3262,6 +3387,7 @@ def _fd_run_cell(args) -> bool:
     handles.append(Line2D([], [], color='black', linewidth=0.9, linestyle=(0, (4, 2)),
                           label='parallel lines enclosing the field (min width apart)'))
     handles.append(Patch(facecolor=NON_FIELD_COLOR, edgecolor='black', label='outside the fields'))
+    handles += _fd_elongation_handles()
     ax.legend(handles=handles, loc='lower left', bbox_to_anchor=(0, 1.01), ncol=4,
               fontsize=8, frameon=False)
 
@@ -3272,7 +3398,7 @@ def _fd_run_cell(args) -> bool:
     fig.suptitle('\n'.join(title), fontsize=9)
     fig.tight_layout()
 
-    save_dir = os.path.join(dirpath, FIELD_DIM_SUBDIR)
+    save_dir = _fd_save_dir(dirpath, session)
     os.makedirs(save_dir, exist_ok=True)
     save_path = os.path.join(save_dir, f'{ntt_name}_field_dimensions.png')
     fig.savefig(save_path, dpi=150)
@@ -3322,7 +3448,7 @@ def _fd_plot_circle(ctx: dict, dirpath: str, session: str, unit: str,
         xs = np.array([int(t.split('-')[0]) for t in r['fld_lin_bin_coords'].split(';')])
         spans.append((max(0, xs.min() - margin), min(n_x, xs.max() + 1 + margin)))
     heights = [1.4] + [max(0.7, min(3.0, 0.8 * fig_w * n_y / max(b - a, 1))) for a, b in spans]
-    fig = Figure(figsize=(fig_w, sum(heights) + 0.8 + 0.55 * len(heights) + 0.18 * len(rows)))
+    fig = Figure(figsize=(fig_w, sum(heights) + 1.2 + 1.0 * len(heights) + 0.18 * len(rows)))
     FigureCanvasAgg(fig)
     gs = fig.add_gridspec(len(heights), 1, height_ratios=heights)
 
@@ -3361,13 +3487,15 @@ def _fd_plot_circle(ctx: dict, dirpath: str, session: str, unit: str,
         ax.set_ylim(extent[2], extent[3])
         ax.set_aspect('equal', adjustable='box')
         ax.set_ylabel('radial (cm)', fontsize=8)
+        el = _fd_draw_elongation(ax, coords, bin_cm)
         shp = pfs.field_shape(coords)
         f = cell_fields[cell_fields['field_number'].astype(int) == r['field_number']].iloc[0]
         txt = (f'F{r["field_number"]}: max {shp["max_width"] * bin_cm:.1f} cm, '
                f'min {shp["min_width"] * bin_cm:.1f} cm, '
                f'ratio {shp["max_width"] / shp["min_width"]:.2f}, '
                f'axes {shp["axis_angle_deg"]:.0f} deg apart, {r["fld_lin_n_bins"]} 2-D bins '
-               f'({int(f["n_bins"])} angular), peak {f["peak_fr_hz"]:.2f} Hz')
+               f'({int(f["n_bins"])} angular), peak {f["peak_fr_hz"]:.2f} Hz\n'
+               f'{_fd_elongation_text(el, bin_cm)}')
         ax.set_title(txt, fontsize=8)
         lines.append(txt)
     if len(shown):
@@ -3380,6 +3508,7 @@ def _fd_plot_circle(ctx: dict, dirpath: str, session: str, unit: str,
     handles.append(Line2D([], [], color='black', linewidth=0.9, linestyle=(0, (4, 2)),
                           label='parallel lines enclosing the field (min width apart)'))
     handles.append(Patch(facecolor=NON_FIELD_COLOR, edgecolor='black', label='outside the fields'))
+    handles += _fd_elongation_handles()
     ntt_name = os.path.splitext(unit)[0]
     title = [f'{session}  |  {ntt_name}  |  {len(rows)} field(s), Circle track linearized']
     title += [f'F{r["field_number"]}: {r["fld_lin_status"]}' for r in rows
@@ -3388,13 +3517,13 @@ def _fd_plot_circle(ctx: dict, dirpath: str, session: str, unit: str,
         title.append(f'WARNING: rebuilt angular peak != Excel peak in field(s) {mismatch}')
     # Title, then the legend under it, then the panels (positions in inches from the top).
     fig_h = fig.get_figheight()
-    title_in, legend_in = 0.08 + 0.18 * len(title), 0.3
+    title_in, legend_in = 0.08 + 0.18 * len(title), 0.5
     fig.suptitle('\n'.join(title), fontsize=9, y=1 - 0.05 / fig_h, va='top')
     fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, 1 - title_in / fig_h),
                ncol=4, fontsize=8, frameon=False)
-    fig.tight_layout(rect=(0, 0, 1, 1 - (title_in + legend_in) / fig_h), h_pad=1.2)
+    fig.tight_layout(rect=(0, 0, 1, 1 - (title_in + legend_in) / fig_h), h_pad=2.5)
 
-    save_dir = os.path.join(dirpath, FIELD_DIM_SUBDIR)
+    save_dir = _fd_save_dir(dirpath, session)
     os.makedirs(save_dir, exist_ok=True)
     save_path = os.path.join(save_dir, f'{ntt_name}_field_dimensions.png')
     fig.savefig(save_path, dpi=150)
@@ -3434,8 +3563,9 @@ def run_field_dimension_maps() -> None:
                 n_saved += bool(future.result())
             except Exception as e:
                 print(f'  ERROR in {a[2]} | {a[3]}: {e}')
-    print(f'Done. {n_saved}/{len(cells)} field dimension map(s) saved in '
-          f'<session>\\{FIELD_DIM_SUBDIR}\\ under {FD_PLACE_CELL_FOLDER}')
+    where = (f'<session>\\{FIELD_DIM_SUBDIR}\\ under {FD_PLACE_CELL_FOLDER}' if FD_SAVE_ROOT is None
+             else f'<session>\\ under {FD_SAVE_ROOT}')
+    print(f'Done. {n_saved}/{len(cells)} field dimension map(s) saved in {where}')
 
 
 # ── Within-field mean firing rate (V20) ─────────────────────────────────────
@@ -3608,6 +3738,69 @@ def add_infield_rate(full_df: pd.DataFrame, full: pd.DataFrame, fields: pd.DataF
         return df
     per_cell, _ = run_infield_rate(full, fields, os.path.join(OUTPUT_DIR, IFR_RESULTS_XLSX))
     return merge_infield_rate(full_df, per_cell)
+
+
+# ── Mean firing rate per covered area (4 Dec 2026) ──────────────────────────
+
+def session_covered_area(fields: pd.DataFrame) -> pd.DataFrame:
+    """One row per session of INPUT_EXCEL 'PlaceFields': n_valid_bins (the ratemap's
+    valid bins, total_occupied_bins; the same for every cell of a session, since the
+    valid-bin mask comes from the occupancy alone), bin_area_cm2 and covered_area_cm2
+    = n_valid_bins x bin_area_cm2. 2-D maps: bins of pc.target_bin_cm x
+    pc.target_bin_cm; Circle (one angular bin per pc.target_bin_cm of arc):
+    pc.target_bin_cm x track_width_cm, as PlaceCell_Main_v22's Circle field area_cm2."""
+    f = fields.copy()
+    f['total_occupied_bins'] = pd.to_numeric(f['total_occupied_bins'], errors='coerce')
+    f['track_width_cm'] = pd.to_numeric(f.get('track_width_cm'), errors='coerce')
+    n_vals = f.groupby('session')['total_occupied_bins'].nunique()
+    if (n_vals > 1).any():
+        print(f'WARNING (covered area): {int((n_vals > 1).sum())} session(s) with more than one '
+              f'total_occupied_bins value; the largest is used:')
+        for s in n_vals[n_vals > 1].index:
+            print(f'    {s}')
+    ses = (f.groupby('session')
+            .agg(map_type=('arena_type', 'first'),
+                 n_valid_bins=('total_occupied_bins', 'max'),
+                 track_width_cm=('track_width_cm', 'max'))
+            .reset_index())
+    circ = ses['map_type'].astype(str).str.lower() == 'circle'
+    ses['bin_area_cm2'] = np.where(circ, pc.target_bin_cm * ses['track_width_cm'],
+                                   pc.target_bin_cm ** 2)
+    ses['covered_area_cm2'] = ses['n_valid_bins'] * ses['bin_area_cm2']
+    return ses
+
+
+def add_area_normalized_fr(full_df: pd.DataFrame, fields: pd.DataFrame) -> pd.DataFrame:
+    """full_df with n_valid_bins, bin_area_cm2, covered_area_cm2 (session_covered_area)
+    and AREA_NORM_FR_COL = mean_fr x or / (covered_area_cm2 / AREA_NORM_FR_UNIT_CM2)
+    (AREA_NORM_FR_MODE). Cells with no covered area get NaN (left out of the comparison)."""
+    ses = session_covered_area(fields)
+    cols = ['n_valid_bins', 'bin_area_cm2', 'covered_area_cm2']
+    df = full_df.drop(columns=cols + [AREA_NORM_FR_COL], errors='ignore')
+    m = df[['session']].merge(ses[['session'] + cols], on='session', how='left')
+    for c in cols:
+        df[c] = m[c].to_numpy()                       # merge keeps the row order of df
+    area = pd.to_numeric(df['covered_area_cm2'], errors='coerce') / AREA_NORM_FR_UNIT_CM2
+    rate = pd.to_numeric(df['mean_fr'], errors='coerce')
+    df[AREA_NORM_FR_COL] = (rate * area if AREA_NORM_FR_MODE == 'multiply'
+                            else rate / area).where(area > 0)
+
+    n_ok = int(df[AREA_NORM_FR_COL].notna().sum())
+    print(f'\n{AREA_NORM_FR_LABEL} ({AREA_NORM_FR_COL}): {n_ok}/{len(df)} place '
+          f'cells with a value.')
+    if n_ok < len(df):
+        bad = df[df[AREA_NORM_FR_COL].isna()]
+        print(f'WARNING: {len(bad)} place cell(s) without a covered area or mean_fr (NaN):')
+        for s, u in zip(bad['session'], bad['unit']):
+            print(f'    {s} | {u}')
+    print(df.groupby('arena_type')
+            .agg(cells=('unit', 'size'), sessions=('session', 'nunique'),
+                 median_valid_bins=('n_valid_bins', 'median'),
+                 median_area_cm2=('covered_area_cm2', 'median'),
+                 median_mean_fr=('mean_fr', 'median'),
+                 **{f'median_{AREA_NORM_FR_COL}': (AREA_NORM_FR_COL, 'median')})
+            .round(4).to_string())
+    return df
 
 
 # ── Multi-peak: ratemap reconstruction (copied from PlaceCell_Main, CPU only) ─
@@ -6576,6 +6769,9 @@ def main():
     if INCLUDE_INFIELD_RATE:
         # Within-field mean firing rate (V20), compared with the other 'Full' metrics.
         full_df = add_infield_rate(full_df, full, fields)
+    if INCLUDE_AREA_NORM_FR:
+        # mean_fr / area covered in the session (4 Dec 2026), compared like mean_fr.
+        full_df = add_area_normalized_fr(full_df, fields)
     field_df     = build_field_metrics_df(full, fields)
     shape_df     = build_field_shape_df(full, fields)
     all_units_df = build_all_units_df(full)

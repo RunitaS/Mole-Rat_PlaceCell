@@ -43,6 +43,31 @@ that vertex; each is extended by half a bin at both ends so that it is exactly
 as long as the width. The min-width line can end outside the field's bins
 (where the parallel lines touch the field at points that do not face each
 other), so the two parallel lines are returned too.
+
+Elongation along the field's curved centre line (field_elongation,
+ELONGATION_COLUMNS; 3 Dec 2026), from the field's bins only (no firing rates),
+bins as squares (bin b spans b .. b + 1). A straight line cannot follow an
+arc-shaped field (along the wall of the round arena, or a C-shaped field), so
+the max length is measured along a curve that stays inside the field:
+  - ends        : the two field points farthest apart along paths inside the
+                  field (geodesic diameter), on a grid of ELONG_SUBDIV x
+                  ELONG_SUBDIV sub-pixels per bin, 8-connected (bins touching
+                  only at a corner stay connected, as in field detection)
+  - centre line : the path between the two ends that keeps furthest from the
+                  field's edges (each step costs length / distance-to-edge **
+                  ELONG_CENTRE_POWER), smoothed along its length (Gaussian,
+                  ELONG_SMOOTH_BINS bins; the ends stay fixed)
+  - max length  : the length of the centre line (fld_cmax_len_*)
+  - min length  : at 1/4, 1/2 and 3/4 of the centre line's length, the
+                  cross-section perpendicular to it: only the continuous piece
+                  of field that the cross-section passes through at the centre
+                  line (it stops at the first gap); the mean of the three
+                  (fld_cmin_len_*)
+  - ratio       : max length / min length (fld_elongation_ratio)
+Every line stays inside the field. For a straight field the centre line is a
+straight line; the ratio is > 1 for round fields too (a disc: 1.10, a square
+bin: 1.5, both measured along the diagonal / diameter; an n x 1 row of bins:
+~n).
 """
 
 from copy import copy
@@ -60,6 +85,26 @@ SHAPE_COLUMNS = [
     'fld_width_ratio',
     'fld_mean_width_bins', 'fld_mean_width_cm',
 ]
+
+# Elongation along the curved centre line (field_elongation), added to the
+# 'PlaceFields' sheet after SHAPE_COLUMNS. Kept in a separate list so that
+# scripts that read SHAPE_COLUMNS from an older _FldShp.xlsx still find all of
+# theirs. fld_cline_straightness = straight distance between the centre line's
+# ends / its length (1 = straight, lower = curved; information only).
+ELONGATION_COLUMNS = [
+    'fld_cmax_len_bins', 'fld_cmax_len_cm', 'fld_cline_straightness',
+    'fld_cmin_q1_len_bins', 'fld_cmin_mid_len_bins', 'fld_cmin_q3_len_bins',
+    'fld_cmin_len_bins', 'fld_cmin_len_cm',
+    'fld_elongation_ratio',
+]
+ALL_SHAPE_COLUMNS = SHAPE_COLUMNS + ELONGATION_COLUMNS
+
+# field_elongation settings (see the module docstring).
+ELONG_SUBDIV        = 10          # sub-pixels per bin side for the centre line
+ELONG_CENTRE_POWER  = 2.0         # step cost = length / distance-to-edge ** this
+ELONG_SMOOTH_BINS   = 1.0         # Gaussian sigma (bins) along the centre line
+ELONG_KNIGHT_MOVES  = True        # sub-pixel paths also take knight moves (less direction bias)
+ELONG_FRACTIONS     = (0.25, 0.5, 0.75)   # cross-sections at these fractions of its length
 
 
 def _parse_bins(bin_coords):
@@ -178,6 +223,220 @@ def field_width_lines(bin_coords) -> dict | None:
             'min_calipers': np.array([[t_lo * t + p * n, t_hi * t + p * n] for p in (p_lo, p_hi)])}
 
 
+def _line_pieces(sq: np.ndarray, p: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Pieces of the line p + t * u (u: unit vector) that lie inside the union
+    of the closed unit squares with lower-left corners `sq` (n, 2): a (k, 2)
+    array of [t_in, t_out], sorted, with touching / overlapping pieces merged
+    (squares that share only a corner stay one piece)."""
+    u = np.where(np.abs(u) < 1e-12, 0.0, np.asarray(u, dtype=float))
+    lo = sq - p                               # square edges relative to p
+    hi = lo + 1.0
+    par = u == 0.0                            # line parallel to that axis
+    inside = (lo <= 0.0) & (hi >= 0.0)        # p within the square's slab on that axis
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t1, t2 = lo / u, hi / u
+    t_min = np.where(par, np.where(inside, -np.inf, np.inf), np.minimum(t1, t2))
+    t_max = np.where(par, np.where(inside, np.inf, -np.inf), np.maximum(t1, t2))
+    t_in, t_out = t_min.max(axis=1), t_max.min(axis=1)
+    hit = t_in <= t_out + 1e-9
+    iv = np.column_stack([t_in[hit], t_out[hit]])
+    if not len(iv):
+        return iv
+    iv = iv[np.argsort(iv[:, 0])]
+    merged = [iv[0].copy()]
+    for a, b in iv[1:]:
+        if a <= merged[-1][1] + 1e-9:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append(np.array([a, b]))
+    return np.array(merged)
+
+
+def _piece_at(pieces: np.ndarray, t: float = 0.0):
+    """The piece of `pieces` (_line_pieces) that contains t, else the nearest
+    one; None if there are no pieces."""
+    if not len(pieces):
+        return None
+    dist = np.maximum(pieces[:, 0] - t, 0.0) + np.maximum(t - pieces[:, 1], 0.0)
+    return pieces[int(np.argmin(dist))]
+
+
+def _field_raster(sq: np.ndarray, s: int) -> tuple:
+    """Mask of the field on a grid of s x s sub-pixels per bin (with an empty
+    one-pixel border) and the bin-unit coordinates of pixel (0, 0)'s centre."""
+    sq = np.round(sq).astype(int)
+    o = sq.min(axis=0)
+    ext = sq.max(axis=0) - o + 1
+    mask = np.zeros((ext[0] * s + 2, ext[1] * s + 2), dtype=bool)
+    for bx, by in sq - o:
+        mask[1 + bx * s:1 + (bx + 1) * s, 1 + by * s:1 + (by + 1) * s] = True
+    return mask, o - 0.5 / s
+
+
+# Steps of the sub-pixel graph: the 8 neighbours, and with ELONG_KNIGHT_MOVES
+# also the 8 knight moves (less direction bias in path lengths: max error ~3 %
+# instead of ~8 %); a knight move is allowed only if both pixels it passes
+# between are in the field. (step, pixels it passes between)
+_STEPS_8 = [((1, 0), ()), ((0, 1), ()), ((1, 1), ()), ((1, -1), ())]
+_STEPS_KNIGHT = [((1, 2), ((0, 1), (1, 1))), ((2, 1), ((1, 0), (1, 1))),
+                 ((1, -2), ((0, -1), (1, -1))), ((2, -1), ((1, 0), (1, -1)))]
+
+
+def _pixel_graph(mask: np.ndarray, node_cost: np.ndarray) -> tuple:
+    """Sparse undirected graph of the True pixels of `mask` (8 neighbours,
+    + knight moves with ELONG_KNIGHT_MOVES; nodes in np.argwhere order); edge
+    weight = step length (pixels) x the mean node_cost of its two ends.
+    Returns (graph, pixel indices (n, 2))."""
+    from scipy.sparse import coo_matrix
+    ij = np.argwhere(mask)
+    idx = np.full(mask.shape, -1, dtype=np.int64)
+    idx[ij[:, 0], ij[:, 1]] = np.arange(len(ij))
+    rows, cols, w = [], [], []
+    steps = _STEPS_8 + (_STEPS_KNIGHT if ELONG_KNIGHT_MOVES else [])
+    for (di, dj), between in steps:
+        b = ij + (di, dj)
+        ok = ((b[:, 0] < mask.shape[0]) & (b[:, 1] >= 0) & (b[:, 1] < mask.shape[1]))
+        a, b = ij[ok], b[ok]
+        ok = mask[b[:, 0], b[:, 1]]
+        for bi, bj in between:
+            ok &= mask[a[:, 0] + bi, np.clip(a[:, 1] + bj, 0, mask.shape[1] - 1)]
+        ia, ib = idx[a[ok, 0], a[ok, 1]], idx[b[ok, 0], b[ok, 1]]
+        rows.append(ia)
+        cols.append(ib)
+        w.append(np.hypot(di, dj) * 0.5 * (node_cost[ia] + node_cost[ib]))
+    n = len(ij)
+    g = coo_matrix((np.concatenate(w), (np.concatenate(rows), np.concatenate(cols))),
+                   shape=(n, n)).tocsr()
+    return g, ij
+
+
+def _resample(xy: np.ndarray, step: float) -> np.ndarray:
+    """Polyline `xy` resampled at equal arc-length steps (ends kept)."""
+    cl = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+    if cl[-1] <= 0:
+        return xy[:1]
+    s = np.linspace(0.0, cl[-1], max(2, int(np.ceil(cl[-1] / step)) + 1))
+    return np.column_stack([np.interp(s, cl, xy[:, 0]), np.interp(s, cl, xy[:, 1])])
+
+
+def _smooth_fixed_ends(xy: np.ndarray, sigma_pts: float) -> np.ndarray:
+    """Gaussian smoothing of a polyline along its length, ends fixed (the
+    path is extended by point reflection through each end before filtering)."""
+    from scipy.ndimage import gaussian_filter1d
+    if len(xy) < 3 or sigma_pts <= 0:
+        return xy
+    m = min(len(xy) - 1, int(np.ceil(4 * sigma_pts)))
+    head = 2 * xy[0] - xy[m:0:-1]
+    tail = 2 * xy[-1] - xy[-2:-m - 2:-1]
+    sm = gaussian_filter1d(np.vstack([head, xy, tail]), sigma_pts, axis=0, mode='nearest')
+    return sm[m:m + len(xy)]
+
+
+def _arc_point(xy: np.ndarray, cl: np.ndarray, s: float) -> np.ndarray:
+    return np.array([np.interp(s, cl, xy[:, 0]), np.interp(s, cl, xy[:, 1])])
+
+
+def _tangent(xy: np.ndarray, cl: np.ndarray, s: float, h: float = 0.5) -> np.ndarray:
+    """Unit tangent of the polyline at arc length s (over +-h bins)."""
+    d = _arc_point(xy, cl, min(cl[-1], s + h)) - _arc_point(xy, cl, max(0.0, s - h))
+    return d / max(np.hypot(*d), 1e-12)
+
+
+def field_elongation(bin_coords) -> dict:
+    """Elongation of one field along its curved centre line, from the field's
+    bins alone (firing rates are not used); see the module docstring. Bin b
+    spans b .. b + 1 (as in field_width_lines); lengths in bins.
+
+    Keys: path ((k, 2) centre line, from one end of the field to the other),
+    max_len (its length), straightness (end-to-end distance / max_len),
+    orth_lens (3,) and orth_segs (3 x (2, 2)) the cross-sections at
+    ELONG_FRACTIONS of the centre line, min_len (their mean), ratio (max_len /
+    min_len), n_pieces (separate pieces of the field; the centre line runs
+    through the largest). All NaN / None if the field has no 2-D bins."""
+    from scipy.ndimage import distance_transform_edt
+    from scipy.sparse.csgraph import connected_components, dijkstra
+    nan = np.nan
+    k_fr = len(ELONG_FRACTIONS)
+    out = dict(path=None, max_len=nan, straightness=nan, orth_lens=np.full(k_fr, nan),
+               orth_segs=[None] * k_fr, min_len=nan, ratio=nan, n_pieces=0)
+    sq = _parse_bins(bin_coords)
+    if sq is None or not len(sq):
+        return out
+    sq = np.unique(sq, axis=0)
+    s = int(ELONG_SUBDIV)
+
+    # Field on a sub-pixel grid; the largest 8-connected piece.
+    mask, origin = _field_raster(sq, s)
+    g_len, ij = _pixel_graph(mask, np.ones(int(mask.sum())))
+    n_pieces, labels = connected_components(g_len, directed=False)
+    if n_pieces > 1:
+        keep = labels == np.argmax(np.bincount(labels))
+        mask = np.zeros_like(mask)
+        mask[ij[keep, 0], ij[keep, 1]] = True
+        g_len, ij = _pixel_graph(mask, np.ones(int(mask.sum())))
+    out['n_pieces'] = int(n_pieces)
+
+    # Ends: geodesic diameter (farthest pair along paths inside the field), by
+    # repeated farthest-point sweeps from the most interior pixel.
+    dt = distance_transform_edt(mask)[ij[:, 0], ij[:, 1]]          # pixels to the edge
+    a = int(np.argmax(dijkstra(g_len, directed=False, indices=int(np.argmax(dt)))))
+    d_a = dijkstra(g_len, directed=False, indices=a)
+    b = int(np.argmax(d_a))
+    best = d_a[b]
+    for _ in range(5):
+        d_b = dijkstra(g_len, directed=False, indices=b)
+        c = int(np.argmax(d_b))
+        if d_b[c] <= best + 1e-9:
+            break
+        a, b, best = b, c, d_b[c]
+
+    # Centre line: cheapest path a -> b when each step costs length / dt ** p.
+    g_mid, _ = _pixel_graph(mask, 1.0 / dt ** ELONG_CENTRE_POWER)
+    _, pred = dijkstra(g_mid, directed=False, indices=a, return_predecessors=True)
+    nodes = [b]
+    while nodes[-1] != a:
+        nodes.append(int(pred[nodes[-1]]))
+    xy = origin + ij[nodes[::-1]] / s                               # bin units, a -> b
+    xy = _smooth_fixed_ends(_resample(xy, 1.0 / s), ELONG_SMOOTH_BINS * s)
+
+    # Extend each end along its tangent to the field's edge (the ends are
+    # sub-pixel centres, ~half a sub-pixel inside the edge; at most 1.5 sub-pixels).
+    cl = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+    if cl[-1] > 0:
+        for end, sign in ((0, -1.0), (-1, 1.0)):
+            cl = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+            u = sign * _tangent(xy, cl, cl[end])
+            piece = _piece_at(_line_pieces(sq, xy[end], u))
+            if piece is not None and piece[1] > 0:
+                ext = xy[end] + min(piece[1], 1.5 / s) * u
+                xy = np.vstack([ext, xy]) if end == 0 else np.vstack([xy, ext])
+        cl = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+    max_len = float(cl[-1])
+    out.update(path=xy, max_len=max_len,
+               straightness=float(np.hypot(*(xy[-1] - xy[0])) / max_len) if max_len > 0 else nan)
+    if max_len <= 0:
+        return out
+
+    # Cross-sections perpendicular to the centre line: the piece of field that
+    # the cross-section passes through at the centre line.
+    lens, segs = [], []
+    for f in ELONG_FRACTIONS:
+        p = _arc_point(xy, cl, f * max_len)
+        t = _tangent(xy, cl, f * max_len)
+        n = np.array([-t[1], t[0]])
+        piece = _piece_at(_line_pieces(sq, p, n))
+        if piece is None:
+            lens.append(0.0)
+            segs.append(None)
+        else:
+            lens.append(float(piece[1] - piece[0]))
+            segs.append(np.array([p + piece[0] * n, p + piece[1] * n]))
+    min_len = float(np.mean(lens))
+    out.update(orth_lens=np.array(lens), orth_segs=segs, min_len=min_len,
+               ratio=max_len / min_len if min_len > 0 else nan)
+    return out
+
+
 def linearization_cut(field_bins, n_theta: int, start: int = 0) -> int:
     """Where to cut a ring of `n_theta` angular bins to unroll it into a line:
     the bin the line starts at. The cut lies between bins c - 1 and c; it
@@ -202,7 +461,8 @@ def linearized_column(bins, cut: int, n_theta: int) -> np.ndarray:
 
 def add_field_shape(fields: pd.DataFrame, shape_coords: pd.Series = None,
                     shape_bin_cm: pd.Series = None) -> pd.DataFrame:
-    """Copy of the 'PlaceFields' dataframe with the SHAPE_COLUMNS added.
+    """Copy of the 'PlaceFields' dataframe with the SHAPE_COLUMNS and the
+    ELONGATION_COLUMNS (field_elongation) added.
 
     `shape_coords` (optional, same index as `fields`): 2-D 'x-y;...' bins that
     replace 'bin_coords' for the shape wherever they are not NaN (Circle
@@ -231,6 +491,17 @@ def add_field_shape(fields: pd.DataFrame, shape_coords: pd.Series = None,
     fields['fld_width_ratio']     = shp['max_width'] / shp['min_width']
     fields['fld_mean_width_bins'] = (shp['max_width'] + shp['min_width']) / 2
     fields['fld_mean_width_cm']   = fields['fld_mean_width_bins'] * bin_cm
+
+    # Elongation along the curved centre line (ELONGATION_COLUMNS), same bins.
+    el = [field_elongation(b) for b in coords]
+    fields['fld_cmax_len_bins']      = [e['max_len'] for e in el]
+    fields['fld_cmax_len_cm']        = fields['fld_cmax_len_bins'] * bin_cm
+    fields['fld_cline_straightness'] = [e['straightness'] for e in el]
+    for i, name in enumerate(['q1', 'mid', 'q3']):
+        fields[f'fld_cmin_{name}_len_bins'] = [e['orth_lens'][i] for e in el]
+    fields['fld_cmin_len_bins']     = [e['min_len'] for e in el]
+    fields['fld_cmin_len_cm']       = fields['fld_cmin_len_bins'] * bin_cm
+    fields['fld_elongation_ratio']  = [e['ratio'] for e in el]
     return fields
 
 

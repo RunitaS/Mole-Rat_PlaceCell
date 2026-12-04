@@ -59,6 +59,13 @@ delta/theta and MAD rejection. Each clipped run is first widened by
 SATURATION_MARGIN_S (0.2 s) on both sides, because filtering spreads the clip
 edges, so an epoch is also rejected if it lies within 0.2 s of clipping.
 
+Mobility epochs (v11, 29 Nov 2026): a 1 s epoch is 'moving' only if EVERY
+tracking frame in it is above SPEED_THRESH_CMS (4 cm/s). Previously the epoch
+median was used, so a moving epoch could hold up to half its frames at or below
+4 cm/s. Immobile epochs are unchanged (median <= 4 cm/s); mixed epochs (median
+above 4 cm/s, some frames at or below it) are dropped from both groups. The
+moving speed colorbar now starts at 4 cm/s.
+
 This script is fully self-contained: it reads Neuralynx .ncs files directly
 (no dependency on FOOOF.py) and recursively processes every .ncs file found
 under a single ROOT_DIR (see Configuration below).
@@ -102,7 +109,7 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 from matplotlib.colors import to_rgba
 from matplotlib.font_manager import FontProperties
-from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
+from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator, NullFormatter
 
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -172,7 +179,7 @@ ROOT_DIR = r'X:\NMR_group_data\Runita\Analysis\Thesis\Corr_Data_SpkQltyFilt\Spik
 NCS_FILE_LIST_CSV = r'X:\NMR_group_data\Runita\Analysis\Thesis\Corr_Data_SpkQltyFilt\SpikeQualityFilt\SpikeQualityFilt_v1_PlaceCellData\PC_True_SiSkaggsAdptBin_Final\NcsFileList\Ncs_files_to_analyse.csv'
 
 # Where results/figures are written (default: alongside ROOT_DIR).
-OUTPUT_DIR = os.path.join(ROOT_DIR,'Results' , 'ACG' , 'ACG_theta_continuity_Fin_woDeltaThetaFilt')
+OUTPUT_DIR = os.path.join(ROOT_DIR,'Results' , 'ACG' , 'ACG_theta_continuity_Fin_MobCorr')
 FIGURE_DIR = os.path.join(OUTPUT_DIR,'figures')
 # Run metadata (all settings, data/script paths) + a copy of this script
 # are written here -- see save_run_metadata.
@@ -272,7 +279,7 @@ MAD_THRESH = 5.0
 # otherwise pass through amplitude-based (MAD) rejection as slow theta.
 # False: the filter is skipped, and the MAD artifact threshold is then computed
 # from every epoch that passed the record-integrity and saturation checks.
-REJECT_DELTATHETA_EPOCHS = False  # True: drop epochs with delta power > theta power
+REJECT_DELTATHETA_EPOCHS = True  # True: drop epochs with delta power > theta power
 DELTA_BAND = (1.0, 3.0)  # Hz
 THETA_BAND = (3.0, 7.0)  # Hz -- matches ACG_FREQ_RANGE
 
@@ -326,8 +333,14 @@ NONTHETA_COLORS = {'moving': '#290132', 'immobile': '#160B33'}
 # its RGB scaled by this factor (2x darker), dark but still distinguishable between animals.
 NONTHETA_ANIMAL_DARKEN = 0.5
 
-# Movement classification -- single-threshold binary split: epoch median
-# speed above SPEED_THRESH_CMS -> 'moving', at/below it -> 'immobile'.
+# Movement classification at SPEED_THRESH_CMS:
+#   'moving'   : EVERY tracking frame in the epoch is above SPEED_THRESH_CMS
+#                (epoch minimum speed > threshold), so no mobility epoch contains
+#                any time spent at or below 4 cm/s;
+#   'immobile' : epoch median speed at/below SPEED_THRESH_CMS (unchanged);
+#   'other'    : median above the threshold but at least one frame at/below it --
+#                mixed epochs, dropped from the analysis (neither mobility nor
+#                immobility).
 SPEED_THRESH_CMS = 4.0
 
 # ---- Arena / session-type segregation ----
@@ -1090,33 +1103,40 @@ def reject_artifact_epochs(epochs, mad_thresh=MAD_THRESH, ref_mask=None):
 
 def classify_epoch_movement(time_us, speed, epoch_t0_us, epoch_t1_us,
                             speed_thresh=SPEED_THRESH_CMS):
-    """Per-epoch median running speed and movement label.
+    """Per-epoch median and minimum running speed and movement label.
 
     Epoch i spans absolute UNIX time [epoch_t0_us[i], epoch_t1_us[i]) -- taken
     from the .ncs record timestamps (epoch_record_integrity), on the same
     UNIX clock as the tracking .csv, so epochs are aligned to actual
-    recording time rather than an assumed shared t=0. Single-threshold binary
-    label: median speed > `speed_thresh` -> 'moving', <= `speed_thresh` ->
-    'immobile'. An epoch whose median speed can't be determined (e.g. NaN
-    from a zero/negative dt in the tracking data) is labelled 'other' and
-    dropped downstream.
+    recording time rather than an assumed shared t=0. Labels:
+      'moving'   : every tracking frame in the epoch is above `speed_thresh`
+                   (min speed > `speed_thresh`), so a mobility epoch never
+                   contains any frame at/below the threshold;
+      'immobile' : median speed <= `speed_thresh`;
+      'other'    : median speed > `speed_thresh` but at least one frame
+                   <= `speed_thresh` (mixed epoch), or speed undeterminable
+                   (e.g. NaN from a zero/negative dt in the tracking data).
+    'other' epochs are dropped downstream. An epoch with no tracking frame
+    inside it takes the speed of the frame nearest its centre (median = min).
     """
     n_total = len(epoch_t0_us)
     med_speed = np.full(n_total, np.nan)
+    min_speed = np.full(n_total, np.nan)
     for i in range(n_total):
         t0, t1 = epoch_t0_us[i], epoch_t1_us[i]
         in_epoch = (time_us >= t0) & (time_us < t1)
-        if in_epoch.any():
+        if in_epoch.any() and np.isfinite(speed[in_epoch]).any():
             med_speed[i] = np.nanmedian(speed[in_epoch])
-        else:
+            min_speed[i] = np.nanmin(speed[in_epoch])
+        elif not in_epoch.any():
             nearest = np.argmin(np.abs(time_us - (t0 + t1) / 2))
-            med_speed[i] = speed[nearest]
+            med_speed[i] = min_speed[i] = speed[nearest]
 
     label = np.full(n_total, 'other', dtype=object)
     valid = ~np.isnan(med_speed)
-    label[valid & (med_speed > speed_thresh)] = 'moving'
+    label[valid & (min_speed > speed_thresh)] = 'moving'
     label[valid & (med_speed <= speed_thresh)] = 'immobile'
-    return med_speed, label
+    return med_speed, min_speed, label
 
 
 # %% ==================== Per-file / root-directory processing =====================
@@ -1133,8 +1153,9 @@ def process_ncs_for_acg(fpath, freq_range=ACG_FREQ_RANGE, freq_resolution=ACG_FR
     '~skipped' downstream as usual.
 
     Returns a DataFrame (one row per epoch) with the quantify_xcorr_epochs
-    columns plus 'movement', 'median_speed_cms', 'epoch_index' and
-    'epoch_start_us'.
+    columns plus 'movement', 'median_speed_cms', 'min_speed_cms',
+    'epoch_index' and 'epoch_start_us'. Mixed epochs (median speed above
+    SPEED_THRESH_CMS but some frames at/below it) are dropped here.
     """
     lfp, records = load_ncs(fpath)
     # clipped samples are found on the raw native-rate trace, before any filtering
@@ -1176,7 +1197,10 @@ def process_ncs_for_acg(fpath, freq_range=ACG_FREQ_RANGE, freq_resolution=ACG_FR
         raise ValueError('No tracking .csv found next to this file -- '
                           'movement labelling (moving/immobile) requires it.')
     time_us, speed = compute_velocity_from_position(pos_path)
-    med_speed, label = classify_epoch_movement(time_us, speed, t0_us, t1_us)
+    med_speed, min_speed, label = classify_epoch_movement(time_us, speed, t0_us, t1_us)
+    n_mixed = int((keep_artifact & (label == 'other') & (med_speed > SPEED_THRESH_CMS)).sum())
+    print(f'    movement: {n_mixed}/{int(keep_artifact.sum())} remaining epochs dropped '
+          f'(median > {SPEED_THRESH_CMS:g} cm/s but some frames <= {SPEED_THRESH_CMS:g} cm/s)')
 
     keep = keep_artifact & np.isin(label, ['moving', 'immobile'])
     if not keep.any():
@@ -1188,6 +1212,7 @@ def process_ncs_for_acg(fpath, freq_range=ACG_FREQ_RANGE, freq_resolution=ACG_FR
                                         ref_bank=ref_bank)
     result['movement'] = label[keep]
     result['median_speed_cms'] = med_speed[keep]
+    result['min_speed_cms'] = min_speed[keep]
     result['epoch_index'] = np.where(keep)[0]
     result['epoch_start_us'] = t0_us[keep]
     result['input_range_uv'] = records['input_range_uv']
@@ -1820,7 +1845,8 @@ def _legend_and_notes_below(fig, center_axes, below_axes, handles, labels, notes
 
 
 def _draw_freq_peakrange_scatter(df, ax_main, ax_top, ax_right, animal=None,
-                                 mode='both', speed_vmax=50.0, moving_cmap='viridis',
+                                 mode='both', speed_vmax=50.0, speed_vmin=SPEED_THRESH_CMS,
+                                 moving_cmap='viridis',
                                  moving_alpha=0.5, immobile_speed_vmax=SPEED_THRESH_CMS,
                                  immobile_cmap='magma', immobile_alpha=1.0,
                                  immobile_edgecolor='#FFB3BA', immobile_edgewidth=0.8,
@@ -1831,7 +1857,8 @@ def _draw_freq_peakrange_scatter(df, ax_main, ax_top, ax_right, animal=None,
     `immobile_cmap` (coloured by per-epoch running speed over
     0-`immobile_speed_vmax`, i.e. the immobile speed range) with a pastel-red
     outline; moving epochs are drawn in `moving_cmap` (coloured by per-epoch
-    running speed over 0-`speed_vmax`) at `moving_alpha` opacity, layered on
+    running speed over `speed_vmin`-`speed_vmax`, i.e. from the 4 cm/s mobility
+    threshold up) at `moving_alpha` opacity, layered on
     top -- the two distinct colormaps keep the heavily-overlapping point
     clouds visually distinguishable. Marginal count histograms follow the
     same colouring (each bar coloured by its epochs' mean speed), and
@@ -1893,9 +1920,9 @@ def _draw_freq_peakrange_scatter(df, ax_main, ax_top, ax_right, animal=None,
                             alpha=immobile_alpha, label='immobile, non-theta', zorder=2)
     sc = None
     if show_moving:
-        speed = np.clip(mov_theta['median_speed_cms'].to_numpy(), 0, speed_vmax)
+        speed = np.clip(mov_theta['median_speed_cms'].to_numpy(), speed_vmin, speed_vmax)
         sc = ax_main.scatter(mov_theta['freq'], mov_theta['peakrangenorm'], c=speed,
-                             cmap=moving_cmap, vmin=0, vmax=speed_vmax, s=14,
+                             cmap=moving_cmap, vmin=speed_vmin, vmax=speed_vmax, s=14,
                              edgecolor='none', alpha=moving_alpha, label='moving', zorder=3)
         # opaque: at moving_alpha the dark colour reads as grey over white
         if not theta_only:
@@ -1924,9 +1951,10 @@ def _draw_freq_peakrange_scatter(df, ax_main, ax_top, ax_right, animal=None,
     moving_cmap_obj = plt.get_cmap(moving_cmap)
     immobile_cmap_obj = plt.get_cmap(immobile_cmap)
 
-    def _speed_colored_counts(group, value_col, bin_edges, cmap_obj, vmax):
+    def _speed_colored_counts(group, value_col, bin_edges, cmap_obj, vmax, vmin=0.0):
         """Per-bin epoch count of `group`, plus each bin's colour from the
-        mean running speed of the epochs that fall in it."""
+        mean running speed of the epochs that fall in it (on the same
+        vmin-vmax scale as the scatter)."""
         n = len(bin_edges) - 1
         idx = np.clip(np.digitize(group[value_col], bin_edges) - 1, 0, n - 1)
         counts = np.zeros(n)
@@ -1935,8 +1963,8 @@ def _draw_freq_peakrange_scatter(df, ax_main, ax_top, ax_right, animal=None,
             m = idx == b
             counts[b] = m.sum()
             if m.any():
-                mean_speed = np.clip(group.loc[m, 'median_speed_cms'].mean(), 0, vmax)
-                colors[b] = cmap_obj(mean_speed / vmax)
+                mean_speed = np.clip(group.loc[m, 'median_speed_cms'].mean(), vmin, vmax)
+                colors[b] = cmap_obj((mean_speed - vmin) / (vmax - vmin))
         return counts, colors
 
     def _movement_hist(bar, size_kw, value_col, bin_edges):
@@ -1948,11 +1976,11 @@ def _draw_freq_peakrange_scatter(df, ax_main, ax_top, ax_right, animal=None,
         imm_counts, imm_colors = _speed_colored_counts(
             imm_theta, value_col, bin_edges, immobile_cmap_obj, immobile_speed_vmax)
         mov_counts, mov_colors = _speed_colored_counts(
-            mov_theta, value_col, bin_edges, moving_cmap_obj, speed_vmax)
+            mov_theta, value_col, bin_edges, moving_cmap_obj, speed_vmax, speed_vmin)
         imm_non_counts, _ = _speed_colored_counts(
             imm_non, value_col, bin_edges, immobile_cmap_obj, immobile_speed_vmax)
         mov_non_counts, _ = _speed_colored_counts(
-            mov_non, value_col, bin_edges, moving_cmap_obj, speed_vmax)
+            mov_non, value_col, bin_edges, moving_cmap_obj, speed_vmax, speed_vmin)
         bar(centers, imm_counts, color=imm_colors, edgecolor=immobile_edgecolor,
             linewidth=immobile_edgewidth, alpha=immobile_alpha, zorder=2, **sizes)
         bar(centers, mov_counts, color=mov_colors, edgecolor='none',
@@ -2013,6 +2041,13 @@ def _add_speed_colorbars(fig, cbar_slot, sc_moving, sc_immobile, label_fontsize=
     cbars = []
     for i, (sc, label) in enumerate(mappables):
         cbar = fig.colorbar(sc, cax=fig.add_subplot(slots[i, 0]))
+        vmin, vmax = sc.norm.vmin, sc.norm.vmax
+        if vmin > 0:
+            # label the bar's lower end (the 4 cm/s mobility threshold on the moving
+            # bar), dropping auto ticks within 15% of the range so labels don't overlap
+            near = 0.15 * (vmax - vmin)
+            auto = MaxNLocator(nbins=5 if len(mappables) == 1 else 4).tick_values(vmin, vmax)
+            cbar.set_ticks([vmin] + [t for t in auto if vmin + near <= t <= vmax])
         cbar.set_label(label, fontsize=label_fontsize)
         cbar.ax.tick_params(labelsize=label_fontsize + 1)
         cbars.append(cbar)
@@ -2424,6 +2459,9 @@ def save_run_metadata(meta_dir=META_DIR):
         'POS_JUMP_THRESH_CMS':      POS_JUMP_THRESH_CMS,
         'POS_SMOOTH_SIGMA_SMP':     POS_SMOOTH_SIGMA_SMP,
         'SPEED_THRESH_CMS':         SPEED_THRESH_CMS,
+        'movement_rule':            'moving: every tracking frame in the epoch > SPEED_THRESH_CMS; '
+                                    'immobile: epoch median speed <= SPEED_THRESH_CMS; '
+                                    'mixed epochs (median > threshold, some frames <= it) dropped',
         # ---- arena / session-type segregation ----
         'arena_session_source':     '.ncs folder path (session folder shared with the .ntt files)',
         'ARENA_TYPES':              ARENA_TYPES,
@@ -2450,6 +2488,7 @@ def save_run_metadata(meta_dir=META_DIR):
         # ---- summaries / plots ----
         'FREQ_HIST_BIN_EDGES':      FREQ_HIST_BIN_EDGES,
         'freq_est_histogram_bins':  30,
+        'moving_speed_vmin_cms':    SPEED_THRESH_CMS,
         'moving_speed_vmax_cms':    50.0,
         'immobile_speed_vmax_cms':  SPEED_THRESH_CMS,
         'moving_cmap':              'viridis',
