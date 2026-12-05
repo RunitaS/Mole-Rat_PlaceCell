@@ -38,6 +38,12 @@ predictor of every fit is acceleration instead of speed:
     (-> Results/ThetaVsAcc/Acc) and with a < -2 cm/s^2 (-> .../Decel), the
     near-zero bin [-2, 2) in neither; predictor = |a| in both, so a positive
     Decel slope means theta rises with harder braking. Tables there are .csv.
+  * Individual-file % summary with dB power (run_percent_positive_dB): the
+    IndividualCorrel_PercentPositive figure (Frequency + PowerRel) is also
+    drawn with PowerdB in place of PowerRel -> IndividualCorrel_PercentPositive_dB.png
+    + IndividualCorrel_per_file_dB.xlsx, in ThetaVsAcc, Acc and Decel. Same
+    fits and BH-FDR rule. Re-plot alone from the parquet with
+    StndAln_ThetaVsAcc_PercentPositive_dB.py.
 
 Speed-script description (pipeline unchanged):
 
@@ -1625,13 +1631,25 @@ def run_acc_vs_theta_persession_stats(df, n_channels_for_bonferroni=1, out_dir=O
 # put in one CORREL_CATEGORIES class. The % summary uses every analysed file
 # as the denominator: files without a fit (< 3 acceleration bins, or no finite
 # value of the measure) are counted as "Not fitted". Power is the relative
-# (normalized) power PowerRel, not PowerdB.
+# (normalized) power PowerRel in the per-file plots, the % summary and the
+# both-significant figure. A second % summary uses the dB power PowerdB
+# instead (INDIV_MEASURES_DB -> IndividualCorrel_PercentPositive_dB.png and
+# IndividualCorrel_per_file_dB.xlsx); its PowerdB fits use the same bins,
+# fit and BH-FDR rule (FDR over the files fitted for PowerdB). Files with no
+# dB baseline (no time bins at DB_BASELINE_SPEED_CMS) have no PowerdB and are
+# counted as "Not fitted". Re-plot it alone from the parquet with
+# StndAln_ThetaVsAcc_PercentPositive_dB.py.
 
 INDIV_DIR = OUTPUT_DIR / 'IndivdualCorrel'
 # (column, panel title, y-axis label)
 INDIV_MEASURES = [
     ("Frequency", "Theta frequency", "Theta Frequency [Hz]"),
     ("PowerRel", "Theta power (relative)", POWER_MEASURES[2][2]),
+]
+# Same % summary with dB power in place of relative power
+INDIV_MEASURES_DB = [
+    ("Frequency", "Theta frequency", "Theta Frequency [Hz]"),
+    ("PowerdB", "Theta power (dB)", POWER_MEASURES[1][2]),
 ]
 INDIV_FDR_Q = 0.05
 # Acceleration-bin inclusion for the individual fits only: no per-file
@@ -1788,20 +1806,22 @@ def _stacked_percent_bars(ax, groups):
     ax.spines[['top', 'right']].set_visible(False)
 
 
-def plot_percent_positive(cls_long, out_path, lab=LAB_ALL):
+def plot_percent_positive(cls_long, out_path, lab=LAB_ALL, measures=None):
     """% of all analysed files in each class: one bar per measure (all files),
-    then one bar per animal for each measure."""
+    then one bar per animal for each measure. `measures` defaults to
+    INDIV_MEASURES (Frequency + PowerRel); INDIV_MEASURES_DB gives the dB version."""
+    measures = INDIV_MEASURES if measures is None else measures
     animals = ordered_animals(cls_long["Animal"])
-    n_panels = 1 + len(INDIV_MEASURES)
-    fig = plt.figure(figsize=(3 + 2.2 * len(animals) * len(INDIV_MEASURES), 7.2))
+    n_panels = 1 + len(measures)
+    fig = plt.figure(figsize=(3 + 2.2 * len(animals) * len(measures), 7.2))
     gs = fig.add_gridspec(2, n_panels, height_ratios=[4, 1.25],
-                          width_ratios=[len(INDIV_MEASURES)] + [len(animals)] * len(INDIV_MEASURES))
+                          width_ratios=[len(measures)] + [len(animals)] * len(measures))
     ax0 = fig.add_subplot(gs[0, 0])
     _stacked_percent_bars(ax0, [(title, cls_long.loc[cls_long["Measure"] == col, "Category"].value_counts())
-                                for col, title, _ in INDIV_MEASURES])
+                                for col, title, _ in measures])
     ax0.set_ylabel("% of LFP files", fontsize=11)
     ax0.set_title("All files", fontsize=12, weight='bold')
-    for k, (col, title, _) in enumerate(INDIV_MEASURES, start=1):
+    for k, (col, title, _) in enumerate(measures, start=1):
         ax = fig.add_subplot(gs[0, k], sharey=ax0)
         sub = cls_long[cls_long["Measure"] == col]
         _stacked_percent_bars(ax, [(a, sub.loc[sub["Animal"] == a, "Category"].value_counts())
@@ -1810,7 +1830,7 @@ def plot_percent_positive(cls_long, out_path, lab=LAB_ALL):
         ax.tick_params(labelleft=False)
 
     lines = []
-    for col, title, _ in INDIV_MEASURES:
+    for col, title, _ in measures:
         c = cls_long.loc[cls_long["Measure"] == col, "Category"].value_counts()
         n = int(c.sum())
         n_pos = int(c.get("Positive, significant", 0) + c.get("Positive, n.s.", 0))
@@ -1824,6 +1844,10 @@ def plot_percent_positive(cls_long, out_path, lab=LAB_ALL):
                  f"{MIN_SPEED_CMS:g} cm/s, no percentile cut, acceleration bins with ≥ "
                  f"{INDIV_MIN_TIME_PER_BIN_S:g} s of data); significant = Benjamini-Hochberg q < "
                  f"{INDIV_FDR_Q:g}, per measure.")
+    if any(col == "PowerdB" for col, _, _ in measures):
+        lines.append(f"Theta power (dB) = 10·log10(P / B), B = the file's {BIN_AGG_METHOD} theta power "
+                     f"while running at {DB_BASELINE_SPEED_CMS[0]:g}–{DB_BASELINE_SPEED_CMS[1]:g} cm/s "
+                     f"(files without such time bins are not fitted).")
     if lab['note']:
         lines.append(lab['note'])
     axl = fig.add_subplot(gs[1, :])
@@ -1968,21 +1992,78 @@ def save_both_significant(cls_long, out_dir=OUTPUT_DIR, lab=LAB_ALL):
     return tbl
 
 
+def _individual_session_meta(df):
+    """One row per analysed file (Session, Recording, Animal), sorted by Session."""
+    return (df[["Session", "Recording", "Animal"]].drop_duplicates("Session")
+              .sort_values("Session").reset_index(drop=True))
+
+
+def classify_individual_measures(df_binned, meta, measures):
+    """{column: per-file fits + BH-FDR class (classify_individual_fits) with the
+    file's Recording/Animal and a Measure column} for each entry of `measures`."""
+    sessions = meta["Session"].tolist()
+    out = {}
+    for col, _title, _ylabel in measures:
+        cls = classify_individual_fits(fit_per_session_ols(df_binned, col), sessions)
+        out[col] = cls.merge(meta, on="Session", how="left").assign(Measure=col)
+    return out
+
+
+def save_percent_positive(cls_long, out_dir, stem_png, stem_table, measures, lab=LAB_ALL):
+    """% summary figure <stem_png>.png and the per-file table + class counts
+    (all files, by animal) <stem_table>.xlsx/.csv for the given `measures`."""
+    out_dir = Path(out_dir)
+    plot_percent_positive(cls_long, out_dir / f"{stem_png}.png", lab, measures)
+    cats = [c for c, _ in CORREL_CATEGORIES]
+    overall = (cls_long.groupby("Measure")["Category"].value_counts().unstack(fill_value=0)
+                       .reindex(columns=cats, fill_value=0))
+    by_animal = (cls_long.groupby(["Measure", "Animal"])["Category"].value_counts()
+                         .unstack(fill_value=0).reindex(columns=cats, fill_value=0))
+    for t in (overall, by_animal):
+        t["n_files"] = t[cats].sum(axis=1)
+        t["pct_slope_positive"] = 100 * (t["Positive, significant"] + t["Positive, n.s."]) / t["n_files"]
+        t["pct_sig_positive"] = 100 * t["Positive, significant"] / t["n_files"]
+        t["pct_sig_negative"] = 100 * t["Negative, significant"] / t["n_files"]
+    cols = ["Measure", "Session", "Animal", "Recording", "beta1", "beta1_se", "intercept",
+            "r", "r2", "pvalue", "qvalue", "n_bins", "Category"]
+    save_tables(out_dir, stem_table, {
+        "per_file": cls_long[cols], "counts_all_files": overall.reset_index(),
+        "counts_by_animal": by_animal.reset_index()}, lab['fmt'])
+    print(overall.to_string())
+
+
+def run_percent_positive_dB(df, out_dir=OUTPUT_DIR, lab=LAB_ALL, cls_freq=None, df_binned=None):
+    """% summary with dB power (INDIV_MEASURES_DB): IndividualCorrel_PercentPositive_dB.png
+    + IndividualCorrel_per_file_dB.xlsx/.csv. Same bins, fits and BH-FDR rule as
+    run_individual_correlations. `cls_freq` (the Frequency entry of
+    classify_individual_measures) and `df_binned` (fig3_trim_and_bin output with
+    INDIV_MIN_TIME_PER_BIN_S) are reused when given instead of being recomputed."""
+    if df_binned is None:
+        _df_clean, df_binned = fig3_trim_and_bin(df, min_bin_s=INDIV_MIN_TIME_PER_BIN_S)
+    meta = _individual_session_meta(df)
+    todo = [m for m in INDIV_MEASURES_DB if not (m[0] == "Frequency" and cls_freq is not None)]
+    per_measure = classify_individual_measures(df_binned, meta, todo)
+    if cls_freq is not None:
+        per_measure["Frequency"] = cls_freq
+    cls_long = pd.concat([per_measure[m[0]] for m in INDIV_MEASURES_DB], ignore_index=True)
+    save_percent_positive(cls_long, out_dir, "IndividualCorrel_PercentPositive_dB",
+                          "IndividualCorrel_per_file_dB", INDIV_MEASURES_DB, lab)
+    return cls_long
+
+
 def run_individual_correlations(df, out_dir=OUTPUT_DIR, lab=LAB_ALL):
     """Per-file OLS fits, FDR classes, one PNG per file in <out_dir>/IndivdualCorrel,
-    the % summary figure and IndividualCorrel_per_file.xlsx."""
+    the % summary figure and IndividualCorrel_per_file.xlsx (relative power),
+    the same % summary with dB power (run_percent_positive_dB) and the
+    both-significant figure."""
     out_dir = Path(out_dir)
     indiv_dir = out_dir / INDIV_DIR.name
     indiv_dir.mkdir(parents=True, exist_ok=True)
     df_clean, df_binned = fig3_trim_and_bin(df, min_bin_s=INDIV_MIN_TIME_PER_BIN_S)
-    meta = (df[["Session", "Recording", "Animal"]].drop_duplicates("Session")
-              .sort_values("Session").reset_index(drop=True))
+    meta = _individual_session_meta(df)
     sessions = meta["Session"].tolist()
 
-    per_measure = {}
-    for col, _title, _ylabel in INDIV_MEASURES:
-        cls = classify_individual_fits(fit_per_session_ols(df_binned, col), sessions)
-        per_measure[col] = cls.merge(meta, on="Session", how="left").assign(Measure=col)
+    per_measure = classify_individual_measures(df_binned, meta, INDIV_MEASURES)
     cls_long = pd.concat(per_measure.values(), ignore_index=True)
 
     raw_by_ses = dict(tuple(df_clean.groupby("Session")))
@@ -1996,25 +2077,11 @@ def run_individual_correlations(df, out_dir=OUTPUT_DIR, lab=LAB_ALL):
         if i % 25 == 0 or i == len(sessions):
             print(f'  individual correlation plots: {i}/{len(sessions)}')
 
-    plot_percent_positive(cls_long, out_dir / "IndividualCorrel_PercentPositive.png", lab)
+    save_percent_positive(cls_long, out_dir, "IndividualCorrel_PercentPositive",
+                          "IndividualCorrel_per_file", INDIV_MEASURES, lab)
+    run_percent_positive_dB(df, out_dir, lab, cls_freq=per_measure.get("Frequency"),
+                            df_binned=df_binned)
     save_both_significant(cls_long, out_dir, lab)   # files significant for both measures
-
-    cats = [c for c, _ in CORREL_CATEGORIES]
-    overall = (cls_long.groupby("Measure")["Category"].value_counts().unstack(fill_value=0)
-                       .reindex(columns=cats, fill_value=0))
-    by_animal = (cls_long.groupby(["Measure", "Animal"])["Category"].value_counts()
-                         .unstack(fill_value=0).reindex(columns=cats, fill_value=0))
-    for t in (overall, by_animal):
-        t["n_files"] = t[cats].sum(axis=1)
-        t["pct_slope_positive"] = 100 * (t["Positive, significant"] + t["Positive, n.s."]) / t["n_files"]
-        t["pct_sig_positive"] = 100 * t["Positive, significant"] / t["n_files"]
-        t["pct_sig_negative"] = 100 * t["Negative, significant"] / t["n_files"]
-    cols = ["Measure", "Session", "Animal", "Recording", "beta1", "beta1_se", "intercept",
-            "r", "r2", "pvalue", "qvalue", "n_bins", "Category"]
-    save_tables(out_dir, "IndividualCorrel_per_file", {
-        "per_file": cls_long[cols], "counts_all_files": overall.reset_index(),
-        "counts_by_animal": by_animal.reset_index()}, lab['fmt'])
-    print(overall.to_string())
     return cls_long
 
 
@@ -2198,7 +2265,9 @@ def save_run_metadata(meta_dir=META_DIR):
                                     'dropped from the individual fits; no percentile cut)',
         'individual_correl':        f'per-file OLS of {[m[0] for m in INDIV_MEASURES]}, '
                                     f'Benjamini-Hochberg FDR q < {INDIV_FDR_Q} across fitted files '
-                                    'per measure; % denominator = all analysed files',
+                                    'per measure; % denominator = all analysed files; '
+                                    f'second % summary with {[m[0] for m in INDIV_MEASURES_DB]} '
+                                    '(IndividualCorrel_PercentPositive_dB)',
         'acc_decel_split':          'all analyses above repeated on Acc (a >= ACC_BIN_WIDTH/2) and Decel '
                                     '(a < -ACC_BIN_WIDTH/2) time bins separately, predictor |a|, 0 bin in '
                                     'neither -> OUTPUT_DIR/Acc, OUTPUT_DIR/Decel (.csv tables)',
