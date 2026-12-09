@@ -74,6 +74,13 @@ except:
     opposite = violet, the RGB mix of the two), overall and per animal
     -> IndividualCorrel_BothSignificant.png/.xlsx. (IndividualCorrel_BothSignificant.py
     still re-plots the v8 per-file workbook only.)
+  * Per-file statistics (run_recfile_stats) -> RecFileStats/: the slope plot
+    (Frequency, PowerdB) and the % figure again with the .ncs FILE as the unit:
+    one dot per fitted file, coloured by animal, black outline if p < INDIV_ALPHA / k;
+    group tests = one-sample t + Wilcoxon on the files (as independent) and the
+    LMM beta1 ~ 1 + (1 | Recording); % of all analysed files per slope class,
+    each file by its own slope sign. Re-draw from the saved parquet with
+    StndAln_ThetaVsSpeed_RecFileStats.py.
   * ADC saturation removed (REJECT_SATURATED_BINS), as in
     Figc_ACG_ScalingCorrected_v11_SaturationReject.py: the amplifier clips at
     +/-InputRange, read from each file's own .ncs header (1500 or 1000 uV).
@@ -1940,6 +1947,7 @@ def run_individual_correlations(df):
     plot_percent_positive(cls_long, OUTPUT_DIR / "IndividualCorrel_PercentPositive.png")
     save_both_significant(cls_long, OUTPUT_DIR)   # recordings significant for both measures
     save_individual_correl_tables(cls_long, files_long, OUTPUT_DIR / "IndividualCorrel_per_file.xlsx")
+    run_recfile_stats(files_long)                 # the same with the file as the unit -> RecFileStats/
     return cls_long
 
 
@@ -1967,6 +1975,196 @@ def save_individual_correl_tables(cls_long, files_long, out_path):
         overall.reset_index().to_excel(xw, sheet_name="counts_all_recordings", index=False)
         by_animal.reset_index().to_excel(xw, sheet_name="counts_by_animal", index=False)
     print(overall.to_string())
+
+
+# %% ==================== Per-file statistics (RecFileStats) ====================
+#
+# The slope plot and the % figure above count recordings (one dot / one unit per
+# recording folder). RecFileStats/ draws them again with the .ncs FILE as the
+# unit, from the same per-file fits (classify_file_fits rows):
+#   FileSlopes_<measure>.png/.xlsx   one dot per fitted file (its own OLS slope),
+#       coloured by animal; significant files (p < INDIV_ALPHA / k, k = fitted
+#       files of its recording) outlined in black; black bar = per-animal mean
+#       of the file slopes. Group tests of the file slopes against 0:
+#         * one-sample t-test and Wilcoxon signed-rank on all fitted files,
+#           files treated as independent;
+#         * linear mixed model beta1 ~ 1 + (1 | Recording), which allows for
+#           files of one recording (same running-speed trace) being alike.
+#   IndividualCorrel_PercentPositive_Files.png   the 5 slope classes as % of all
+#       analysed files (not-fitted files included), all + by animal; each file
+#       classed by its own slope sign and its own p < INDIV_ALPHA / k.
+#   IndividualCorrel_FileClasses.xlsx   per-file rows and class counts.
+# Only INDIV_MEASURES (Frequency, PowerdB). Re-draw from the saved parquet with
+# StndAln_ThetaVsSpeed_RecFileStats.py.
+
+REC_FILE_DIR = OUTPUT_DIR / 'RecFileStats'
+
+
+def _darker(color, factor=0.6):
+    """`color` with its RGB scaled by `factor` (thin edge of the n.s. dots)."""
+    import matplotlib.colors as mcolors
+    return tuple(c * factor for c in mcolors.to_rgb(color))
+
+
+def summarise_file_slopes(file_rows):
+    """Group tests of the per-file OLS slopes (fitted files of classify_file_fits
+    rows) against 0: one-sample t and Wilcoxon on the files as independent
+    points, and the LMM beta1 ~ 1 + (1 | Recording). Returns (stats dict,
+    fitted file rows, per-animal table)."""
+    f = file_rows[file_rows["beta1"].notna()].copy()
+    slopes = f["beta1"].to_numpy()
+    n = len(slopes)
+    t_res = ttest_1samp(slopes, 0.0) if n >= 2 else None
+    try:
+        w_res = wilcoxon(slopes)
+    except ValueError:
+        w_res = None
+
+    lmm = dict(lmm_beta1=np.nan, lmm_se=np.nan, lmm_z=np.nan, lmm_pvalue=np.nan,
+               lmm_var_recording=np.nan, lmm_var_residual=np.nan, lmm_converged=False)
+    if n >= 3 and f["Recording"].nunique() >= 2:
+        # slopes are rescaled to unit SD for the fit (the optimiser struggles with
+        # tiny values such as Hz per cm/s); estimate and SE are scaled back, z and p
+        # are unchanged by the scaling
+        scale = slopes.std(ddof=1) or 1.0
+        d = f.assign(y=f["beta1"] / scale)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = smf.mixedlm("y ~ 1", d, groups=d["Recording"]).fit(reml=True)
+        lmm = dict(lmm_beta1=res.fe_params["Intercept"] * scale,
+                   lmm_se=res.bse_fe["Intercept"] * scale,
+                   lmm_z=res.tvalues["Intercept"], lmm_pvalue=res.pvalues["Intercept"],
+                   lmm_var_recording=float(res.cov_re.iloc[0, 0]) * scale ** 2,
+                   lmm_var_residual=res.scale * scale ** 2,
+                   lmm_converged=bool(res.converged),
+                   lmm_warnings="; ".join(sorted({str(w.message) for w in caught})))
+
+    per_animal = (f.groupby("Animal", as_index=False)
+                   .agg(beta1_mean=("beta1", "mean"), beta1_sd=("beta1", "std"),
+                        n_files=("beta1", "size"), n_recordings=("Recording", "nunique"),
+                        n_sig=("significant", "sum")))
+    per_animal = per_animal.set_index("Animal").loc[ordered_animals(per_animal["Animal"])].reset_index()
+
+    sig = f["significant"].astype(bool)
+    stats = {
+        "n_files": n,
+        "n_files_not_fitted": int(file_rows["beta1"].isna().sum()),
+        "n_recordings": f["Recording"].nunique(),
+        "n_animals": f["Animal"].nunique(),
+        "beta1_mean": slopes.mean() if n else np.nan,
+        "beta1_sem": slopes.std(ddof=1) / np.sqrt(n) if n >= 2 else np.nan,
+        "t": t_res.statistic if t_res else np.nan,
+        "t_pvalue": t_res.pvalue if t_res else np.nan,
+        "wilcoxon_W": w_res.statistic if w_res else np.nan,
+        "wilcoxon_pvalue": w_res.pvalue if w_res else np.nan,
+        "n_positive": int((slopes > 0).sum()),
+        "n_sig_positive": int((sig & (f["beta1"] > 0)).sum()),
+        "n_sig_negative": int((sig & (f["beta1"] <= 0)).sum()),
+        **lmm,
+    }
+    return stats, f, per_animal
+
+
+def plot_file_slopes(f, grp, ylabel, title, out_path):
+    """One dot per fitted file (its own OLS slope), grouped and coloured by
+    animal; significant files (p < INDIV_ALPHA / k) outlined in black; black bar =
+    per-animal mean of the file slopes; group tests below the plot."""
+    rng = np.random.default_rng(0)
+    animals_here = ordered_animals(f["Animal"])
+
+    fig, ax = plt.subplots(figsize=(1.6 * len(animals_here) + 2, 4.5))
+    for i, a in enumerate(animals_here):
+        g = f[f["Animal"] == a]
+        x = i + rng.uniform(-0.18, 0.18, len(g))
+        sig = g["significant"].astype(bool).to_numpy()
+        col = animal_color(a)
+        ax.scatter(x[~sig], g["beta1"].to_numpy()[~sig], s=36, color=col,
+                   edgecolor=_darker(col, 0.8), linewidth=0.5, zorder=3)
+        ax.scatter(x[sig], g["beta1"].to_numpy()[sig], s=36, color=col,
+                   edgecolor='k', linewidth=1.2, zorder=3.5)
+        ax.hlines(g["beta1"].mean(), i - 0.3, i + 0.3, color='black', lw=2, zorder=4)
+    ax.axhline(0, color='grey', ls='--', lw=1)
+    ax.set_xticks(range(len(animals_here)))
+    ax.set_xticklabels(animals_here)
+    ax.set_xlim(-0.6, len(animals_here) - 0.4)
+    ax.set_ylabel(ylabel, fontsize=12)
+    ax.grid(True, axis='y', linestyle='--', alpha=0.4)
+    ax.set_title(title, fontsize=13, weight='bold')
+    handles = [plt.Line2D([], [], ls='', marker='o', ms=7, mfc='0.8', mec='k', mew=1.2,
+                          label=f"Significant (p < {INDIV_ALPHA:g} / k): black outline"),
+               plt.Line2D([], [], ls='', marker='o', ms=7, mfc='0.8', mec=_darker('0.8', 0.8), mew=0.5,
+                          label="n.s.")]
+
+    n = grp["n_files"]
+    details = "\n".join([
+        f"Mean β₁ = {grp['beta1_mean']:.3g} ± {grp['beta1_sem']:.2g} SEM (files)",
+        f"Files as independent: one-sample t({n - 1}) = {grp['t']:.2f},  p = {grp['t_pvalue']:.3g};  "
+        f"Wilcoxon W = {grp['wilcoxon_W']:.4g},  p = {grp['wilcoxon_pvalue']:.3g}",
+        f"LMM β₁ ~ 1 + (1 | recording): β₁ = {grp['lmm_beta1']:.3g} ± {grp['lmm_se']:.2g} SE,  "
+        f"z = {grp['lmm_z']:.2f},  p = {grp['lmm_pvalue']:.3g}"
+        + ("" if grp['lmm_converged'] else "  (not converged)")
+        + ("  (recording variance at 0: same as files independent)"
+           if "boundary" in str(grp.get('lmm_warnings', '')) else ""),
+        f"{grp['n_positive']}/{n} files with positive slope;  significant: "
+        f"{grp['n_sig_positive']} positive, {grp['n_sig_negative']} negative",
+        f"n = {n} fitted files from {grp['n_recordings']} recordings, {grp['n_animals']} animals"
+        + (f" ({grp['n_files_not_fitted']} files not fitted)" if grp['n_files_not_fitted'] else ""),
+        f"Significant = file slope p < {INDIV_ALPHA:g} / k (k = fitted files of its recording). "
+        "Black bars: per-animal mean of file slopes",
+    ])
+    add_details_below(fig, ax, details, legend_handles=handles, legend_ncol=2)
+    fig.savefig(out_path, dpi=200, bbox_inches='tight', pad_inches=0.2)
+    plt.close(fig)
+
+
+def run_recfile_stats(files_long, out_dir=REC_FILE_DIR):
+    """Per-file versions of Fig3_recording_slopes_<measure>.png (INDIV_MEASURES
+    only) and IndividualCorrel_PercentPositive.png -> `out_dir` (RecFileStats).
+    `files_long`: classify_file_fits rows of every INDIV_MEASURES measure."""
+    global REC_SIG_RULE
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    units = {"Frequency": "Hz", **{m[0]: m[4] for m in POWER_MEASURES}}
+    for col, _title, _ylabel in INDIV_MEASURES:
+        rows = files_long[files_long["Measure"] == col]
+        grp, f, per_animal = summarise_file_slopes(rows)
+        plot_file_slopes(f, grp, ylabel=f"β₁ ({units[col]} per cm/s)",
+                         title=f"Theta {col} vs. Speed slope (per file)",
+                         out_path=out_dir / f"FileSlopes_{col}.png")
+        file_cols = ["Session", "Recording", "Animal", "beta1", "beta1_se", "intercept", "r", "r2",
+                     "pvalue", "k_files", "alpha_bonf", "significant", "n_bins", "Category"]
+        with pd.ExcelWriter(out_dir / f"FileSlopes_{col}.xlsx") as xw:
+            rows[file_cols].rename(columns={"Session": "File"}).to_excel(xw, sheet_name="per_file", index=False)
+            per_animal.to_excel(xw, sheet_name="per_animal", index=False)
+            pd.DataFrame([grp]).to_excel(xw, sheet_name="group_test", index=False)
+        print(f"{col} per file: beta1 = {grp['beta1_mean']:.4g} +/- {grp['beta1_sem']:.3g} SEM, "
+              f"n = {grp['n_files']} files; t p = {grp['t_pvalue']:.3g}, Wilcoxon p = "
+              f"{grp['wilcoxon_pvalue']:.3g}; LMM beta1 = {grp['lmm_beta1']:.4g}, p = {grp['lmm_pvalue']:.3g}"
+              f"{'' if grp['lmm_converged'] else ' (not converged)'}; significant +{grp['n_sig_positive']} "
+              f"/ -{grp['n_sig_negative']}")
+
+    prev_rule = REC_SIG_RULE
+    REC_SIG_RULE = 'file'        # read by the % figure's texts
+    try:
+        cls_f = file_level_classes(files_long)
+        plot_percent_positive(cls_f, out_dir / "IndividualCorrel_PercentPositive_Files.png")
+        cats = [c for c, _ in CORREL_CATEGORIES]
+        with pd.ExcelWriter(out_dir / "IndividualCorrel_FileClasses.xlsx") as xw:
+            cls_f.rename(columns={"Recording": "File", "Folder": "Recording"}).to_excel(
+                xw, sheet_name="per_file", index=False)
+            for name, keys in (("counts_all_files", ["Measure"]), ("counts_by_animal", ["Measure", "Animal"])):
+                t = (cls_f.groupby(keys)["Category"].value_counts().unstack(fill_value=0)
+                          .reindex(columns=cats, fill_value=0))
+                t["n_files"] = t[cats].sum(axis=1)
+                t["pct_slope_positive"] = 100 * (t["Positive, significant"] + t["Positive, n.s."]) / t["n_files"]
+                t["pct_sig_positive"] = 100 * t["Positive, significant"] / t["n_files"]
+                t["pct_sig_negative"] = 100 * t["Negative, significant"] / t["n_files"]
+                t.reset_index().to_excel(xw, sheet_name=name, index=False)
+                if name == "counts_all_files":
+                    print(t.to_string())
+    finally:
+        REC_SIG_RULE = prev_rule
+    print(f"Per-file statistics -> {out_dir}")
 
 
 # %% ==================== Arena / session-type / animal-controlled comparisons =========
