@@ -1865,9 +1865,11 @@ def run_acc_vs_theta_persession_stats(df, n_channels_for_bonferroni=1, out_dir=O
 # acceleration-bin inclusion rule (INDIV_MIN_TIME_PER_BIN_S),
 # so slopes differ from Fig3_persession_OLS_<measure>.xlsx. Per measure, the p-values
 # of all fitted files are Benjamini-Hochberg FDR-corrected, and each file is
-# put in one CORREL_CATEGORIES class. The % summary uses every analysed file
-# as the denominator: files without a fit (< 3 acceleration bins, or no finite
-# value of the measure) are counted as "Not fitted". Power is the relative
+# put in one CORREL_CATEGORIES class. Files without a fit (< 3 acceleration
+# bins with >= INDIV_MIN_TIME_PER_BIN_S of data, or no finite value of the
+# measure) are classed "Not fitted"; the % summary figure and its pct_* table
+# columns use the fitted files only as the denominator (not-fitted files are
+# left out of the bars, their count is given in the figure text). Power is the relative
 # (normalized) power PowerRel in the per-file plots, the % summary and the
 # both-significant figure. A second % summary uses the dB power PowerdB
 # instead (INDIV_MEASURES_DB -> IndividualCorrel_PercentPositive_dB.png and
@@ -1902,6 +1904,8 @@ CORREL_CATEGORIES = [
     ("Negative, significant", "#1c5cab"),
     ("Not fitted",            "#d9d8d4"),
 ]
+# Classes shown in the % summary bars: fitted files only
+FITTED_CATEGORIES = [(c, col) for c, col in CORREL_CATEGORIES if c != "Not fitted"]
 _DARK_CATEGORIES = {"Positive, significant", "Negative, significant"}
 # Epoch cloud behind the speed-bin medians (individual plots only): every
 # 0.25 s time bin that went into the fit, drawn as a small borderless gray dot
@@ -2015,13 +2019,15 @@ def plot_individual_correlation(ses_id, raw, binned, cls_rows, out_path, lab=LAB
 
 
 def _stacked_percent_bars(ax, groups):
-    """`groups`: list of (x label, Series of class counts). One 100% bar each."""
-    cats = [c for c, _ in CORREL_CATEGORIES]
+    """`groups`: list of (x label, Series of class counts). One 100% bar each,
+    over the fitted files only ("Not fitted" files are left out of the bar and
+    of the denominator; n above the bar = fitted files)."""
+    cats = [c for c, _ in FITTED_CATEGORIES]
     for i, (_label, counts) in enumerate(groups):
         counts = counts.reindex(cats, fill_value=0)
         total = counts.sum()
         bottom = 0.0
-        for cat, color in CORREL_CATEGORIES:
+        for cat, color in FITTED_CATEGORIES:
             pct = 100 * counts[cat] / total if total else 0
             if pct > 0:
                 ax.bar(i, pct, bottom=bottom, width=0.7, color=color,
@@ -2044,9 +2050,11 @@ def _stacked_percent_bars(ax, groups):
 
 
 def plot_percent_positive(cls_long, out_path, lab=LAB_ALL, measures=None):
-    """% of all analysed files in each class: one bar per measure (all files),
-    then one bar per animal for each measure. `measures` defaults to
-    INDIV_MEASURES (Frequency + PowerRel); INDIV_MEASURES_DB gives the dB version."""
+    """% of fitted files in each class: one bar per measure (all files),
+    then one bar per animal for each measure. Not-fitted files are excluded from
+    the bars and the denominators; their number is given in the text below.
+    `measures` defaults to INDIV_MEASURES (Frequency + PowerRel);
+    INDIV_MEASURES_DB gives the dB version."""
     measures = INDIV_MEASURES if measures is None else measures
     animals = ordered_animals(cls_long["Animal"])
     n_panels = 1 + len(measures)
@@ -2056,7 +2064,7 @@ def plot_percent_positive(cls_long, out_path, lab=LAB_ALL, measures=None):
     ax0 = fig.add_subplot(gs[0, 0])
     _stacked_percent_bars(ax0, [(title, cls_long.loc[cls_long["Measure"] == col, "Category"].value_counts())
                                 for col, title, _ in measures])
-    ax0.set_ylabel("% of LFP files", fontsize=11)
+    ax0.set_ylabel("% of fitted LFP files", fontsize=11)
     ax0.set_title("All files", fontsize=12, weight='bold')
     for k, (col, title, _) in enumerate(measures, start=1):
         ax = fig.add_subplot(gs[0, k], sharey=ax0)
@@ -2069,18 +2077,21 @@ def plot_percent_positive(cls_long, out_path, lab=LAB_ALL, measures=None):
     lines = []
     for col, title, _ in measures:
         c = cls_long.loc[cls_long["Measure"] == col, "Category"].value_counts()
-        n = int(c.sum())
+        n_all = int(c.sum())
+        n_nf = int(c.get("Not fitted", 0))
+        n = n_all - n_nf                      # fitted files = denominator
+        pct = (lambda k: 100 * k / n) if n else (lambda k: float('nan'))
         n_pos = int(c.get("Positive, significant", 0) + c.get("Positive, n.s.", 0))
-        n_fit = n - int(c.get("Not fitted", 0))
-        lines.append(f"{title}: slope > 0 in {n_pos}/{n} files ({100 * n_pos / n:.1f}%); "
+        lines.append(f"{title}: slope > 0 in {n_pos}/{n} fitted files ({pct(n_pos):.1f}%); "
                      f"significantly positive in {c.get('Positive, significant', 0)}/{n} "
-                     f"({100 * c.get('Positive, significant', 0) / n:.1f}%); "
-                     f"significantly negative in {c.get('Negative, significant', 0)}/{n}; "
-                     f"not fitted {c.get('Not fitted', 0)}/{n}  (BH-FDR over {n_fit} fitted files)")
+                     f"({pct(c.get('Positive, significant', 0)):.1f}%); "
+                     f"significantly negative in {c.get('Negative, significant', 0)}/{n} "
+                     f"({pct(c.get('Negative, significant', 0)):.1f}%); "
+                     f"{n_nf}/{n_all} files not fitted and excluded")
     lines.append(f"Per-file OLS of {FIG3_ACC_BIN_WIDTH:g} {ACC_UNIT} acceleration-bin medians (speeds ≥ "
                  f"{MIN_SPEED_CMS:g} cm/s, no percentile cut, acceleration bins with ≥ "
-                 f"{INDIV_MIN_TIME_PER_BIN_S:g} s of data); significant = Benjamini-Hochberg q < "
-                 f"{INDIV_FDR_Q:g}, per measure.")
+                 f"{INDIV_MIN_TIME_PER_BIN_S:g} s of data; files with < 3 such bins are not fitted); "
+                 f"significant = Benjamini-Hochberg q < {INDIV_FDR_Q:g} over the fitted files, per measure.")
     if any(col == "PowerdB" for col, _, _ in measures):
         lines.append(f"Theta power (dB) = 10·log10(P / B), B = the file's {BIN_AGG_METHOD} theta power "
                      f"while running at {DB_BASELINE_SPEED_CMS[0]:g}–{DB_BASELINE_SPEED_CMS[1]:g} cm/s "
@@ -2089,9 +2100,9 @@ def plot_percent_positive(cls_long, out_path, lab=LAB_ALL, measures=None):
         lines.append(lab['note'])
     axl = fig.add_subplot(gs[1, :])
     axl.axis('off')
-    handles = [plt.Rectangle((0, 0), 1, 1, color=color) for _, color in CORREL_CATEGORIES]
-    axl.legend(handles, [c for c, _ in CORREL_CATEGORIES], loc='upper center',
-               ncol=len(CORREL_CATEGORIES), frameon=False, fontsize=9)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=color) for _, color in FITTED_CATEGORIES]
+    axl.legend(handles, [c for c, _ in FITTED_CATEGORIES], loc='upper center',
+               ncol=len(FITTED_CATEGORIES), frameon=False, fontsize=9)
     axl.text(0.5, 0.55, "\n".join(lines), transform=axl.transAxes, ha='center', va='top',
              fontsize=9, linespacing=1.5)
     fig.suptitle(f"Theta vs. {lab['name'].lower()}: individual-file correlations", fontsize=13, weight='bold')
@@ -2492,10 +2503,13 @@ def save_percent_positive(cls_long, out_dir, stem_png, stem_table, measures, lab
     by_animal = (cls_long.groupby(["Measure", "Animal"])["Category"].value_counts()
                          .unstack(fill_value=0).reindex(columns=cats, fill_value=0))
     for t in (overall, by_animal):
+        # percentages over the fitted files only (as in the figure)
         t["n_files"] = t[cats].sum(axis=1)
-        t["pct_slope_positive"] = 100 * (t["Positive, significant"] + t["Positive, n.s."]) / t["n_files"]
-        t["pct_sig_positive"] = 100 * t["Positive, significant"] / t["n_files"]
-        t["pct_sig_negative"] = 100 * t["Negative, significant"] / t["n_files"]
+        t["n_files_fitted"] = t["n_files"] - t["Not fitted"]
+        n_fit = t["n_files_fitted"].replace(0, np.nan)
+        t["pct_slope_positive"] = 100 * (t["Positive, significant"] + t["Positive, n.s."]) / n_fit
+        t["pct_sig_positive"] = 100 * t["Positive, significant"] / n_fit
+        t["pct_sig_negative"] = 100 * t["Negative, significant"] / n_fit
     cols = ["Measure", "Session", "Animal", "Recording", "beta1", "beta1_se", "intercept",
             "r", "r2", "pvalue", "qvalue", "n_bins", "Category"]
     save_tables(out_dir, stem_table, {

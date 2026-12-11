@@ -1546,8 +1546,10 @@ def run_speed_vs_theta_persession_stats(df, n_channels_for_bonferroni=1):
 # files (the slope-plot dot), so a significant recording is classed by that
 # mean even if its significant file has the other sign (counted in the
 # workbook, n_sig_files_opposite). Recordings with no fitted file (every file
-# < 3 speed bins) are "Not fitted"; the % summary uses every analysed recording
-# as the denominator. Power is the dB-baseline power PowerdB.
+# < 3 speed bins) are "Not fitted" (with the file unit: files with < 3 speed
+# bins); the % summary figures and their pct_* table columns use the fitted
+# units only as the denominator (not-fitted units are left out of the bars,
+# their count is given in the figure text). Power is the dB-baseline power PowerdB.
 
 INDIV_DIR = OUTPUT_DIR / 'IndivdualCorrel'
 # (column, panel title, y-axis label)
@@ -1644,6 +1646,8 @@ CORREL_CATEGORIES = [
     ("Negative, significant", "#1c5cab"),
     ("Not fitted",            "#d9d8d4"),
 ]
+# Classes shown in the % summary bars: fitted units only
+FITTED_CATEGORIES = [(c, col) for c, col in CORREL_CATEGORIES if c != "Not fitted"]
 _DARK_CATEGORIES = {"Positive, significant", "Negative, significant"}
 # Epoch cloud behind the speed-bin medians (individual plots only): every
 # 0.25 s time bin that went into the fit, drawn as a small borderless gray dot
@@ -1811,13 +1815,15 @@ def plot_individual_correlation(ses_id, raw, binned, cls_rows, out_path):
 
 
 def _stacked_percent_bars(ax, groups):
-    """`groups`: list of (x label, Series of class counts). One 100% bar each."""
-    cats = [c for c, _ in CORREL_CATEGORIES]
+    """`groups`: list of (x label, Series of class counts). One 100% bar each,
+    over the fitted units only ("Not fitted" ones are left out of the bar and
+    of the denominator; n above the bar = fitted units)."""
+    cats = [c for c, _ in FITTED_CATEGORIES]
     for i, (_label, counts) in enumerate(groups):
         counts = counts.reindex(cats, fill_value=0)
         total = counts.sum()
         bottom = 0.0
-        for cat, color in CORREL_CATEGORIES:
+        for cat, color in FITTED_CATEGORIES:
             pct = 100 * counts[cat] / total if total else 0
             if pct > 0:
                 ax.bar(i, pct, bottom=bottom, width=0.7, color=color,
@@ -1840,9 +1846,10 @@ def _stacked_percent_bars(ax, groups):
 
 
 def plot_percent_positive(cls_long, out_path):
-    """% of all analysed recordings in each class (classify_recordings rows):
-    one bar per measure (all recordings), then one bar per animal for each
-    measure."""
+    """% of fitted units (files, or recordings with a recording rule) in each
+    class (file_level_classes / classify_recordings rows): one bar per measure
+    (all units), then one bar per animal for each measure. Not-fitted units are
+    excluded from the bars and the denominators; their number is in the text."""
     animals = ordered_animals(cls_long["Animal"])
     n_panels = 1 + len(INDIV_MEASURES)
     fig = plt.figure(figsize=(3 + 2.2 * len(animals) * len(INDIV_MEASURES), 7.2))
@@ -1851,7 +1858,7 @@ def plot_percent_positive(cls_long, out_path):
     ax0 = fig.add_subplot(gs[0, 0])
     _stacked_percent_bars(ax0, [(title, cls_long.loc[cls_long["Measure"] == col, "Category"].value_counts())
                                 for col, title, _ in INDIV_MEASURES])
-    ax0.set_ylabel(f"% of {unit_name()}", fontsize=11)
+    ax0.set_ylabel(f"% of fitted {unit_name()}", fontsize=11)
     ax0.set_title(f"All {unit_name()}", fontsize=12, weight='bold')
     for k, (col, title, _) in enumerate(INDIV_MEASURES, start=1):
         ax = fig.add_subplot(gs[0, k], sharey=ax0)
@@ -1865,19 +1872,25 @@ def plot_percent_positive(cls_long, out_path):
     for col, title, _ in INDIV_MEASURES:
         sub = cls_long[cls_long["Measure"] == col]
         c = sub["Category"].value_counts()
-        n = int(c.sum())
+        n_all = int(c.sum())
+        n_nf = int(c.get("Not fitted", 0))
+        n = n_all - n_nf                      # fitted units = denominator
+        pct = (lambda k: 100 * k / n) if n else (lambda k: float('nan'))
         n_pos = int(c.get("Positive, significant", 0) + c.get("Positive, n.s.", 0))
         n_files = int(sub["n_files_fitted"].sum())
         lines.append(f"{title}: {'slope' if unit_is_file() else 'mean slope'} > 0 in {n_pos}/{n} "
-                     f"{unit_name()} ({100 * n_pos / n:.1f}%); "
+                     f"fitted {unit_name()} ({pct(n_pos):.1f}%); "
                      f"significantly positive in {c.get('Positive, significant', 0)}/{n} "
-                     f"({100 * c.get('Positive, significant', 0) / n:.1f}%); "
-                     f"significantly negative in {c.get('Negative, significant', 0)}/{n}; "
-                     f"not fitted {c.get('Not fitted', 0)}/{n}  ({n_files} fitted files)")
+                     f"({pct(c.get('Positive, significant', 0)):.1f}%); "
+                     f"significantly negative in {c.get('Negative, significant', 0)}/{n} "
+                     f"({pct(c.get('Negative, significant', 0)):.1f}%); "
+                     f"{n_nf}/{n_all} {unit_name()} not fitted and excluded"
+                     + ("" if unit_is_file() else f"  ({n_files} fitted files)"))
     lines.append(f"Per-file OLS of {FIG3_SPEED_BIN_WIDTH_CMS:g} cm/s speed-bin medians (speeds ≥ "
                  f"{MIN_SPEED_CMS:g} cm/s, top {100 - FIG3_SPEED_UPPER_PCTILE:g}% of each file's mobile "
-                 f"speeds dropped; = Fig3_recording_slopes). A file is significant if its slope p < "
-                 f"{INDIV_ALPHA:g} / k (Bonferroni over the k files of its recording, Dunn et al.);")
+                 f"speeds dropped; files with < 3 speed bins are not fitted; = {slopes_stem()}). "
+                 f"A file is significant if its slope p < "
+                 f"{INDIV_ALPHA:g} / k (Bonferroni over the k fitted files of its recording, Dunn et al.);")
     if unit_is_file():
         lines.append("unit = file: every file counted on its own; sign = sign of the file's own slope.")
     else:
@@ -1885,9 +1898,9 @@ def plot_percent_positive(cls_long, out_path):
                      "of its files (its dot in Fig3_recording_slopes).")
     axl = fig.add_subplot(gs[1, :])
     axl.axis('off')
-    handles = [plt.Rectangle((0, 0), 1, 1, color=color) for _, color in CORREL_CATEGORIES]
-    axl.legend(handles, [c for c, _ in CORREL_CATEGORIES], loc='upper center',
-               ncol=len(CORREL_CATEGORIES), frameon=False, fontsize=9)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=color) for _, color in FITTED_CATEGORIES]
+    axl.legend(handles, [c for c, _ in FITTED_CATEGORIES], loc='upper center',
+               ncol=len(FITTED_CATEGORIES), frameon=False, fontsize=9)
     axl.text(0.5, 0.55, "\n".join(lines), transform=axl.transAxes, ha='center', va='top',
              fontsize=9, linespacing=1.5)
     fig.suptitle(f"Theta vs. running speed: individual-{unit_name(False)} correlations" + rec_sig_suffix(),
@@ -2319,6 +2332,18 @@ def run_individual_correlations(df):
     return cls_long
 
 
+def _add_fitted_pcts(t, cats, n_col):
+    """Class-count table `t` (one column per class in `cats`): adds n_col (all
+    units), <n_col>_fitted and the pct_* columns over the FITTED units only (as
+    in the % figures; "Not fitted" stays as a count)."""
+    t[n_col] = t[cats].sum(axis=1)
+    t[f"{n_col}_fitted"] = t[n_col] - t["Not fitted"]
+    n_fit = t[f"{n_col}_fitted"].replace(0, np.nan)
+    t["pct_slope_positive"] = 100 * (t["Positive, significant"] + t["Positive, n.s."]) / n_fit
+    t["pct_sig_positive"] = 100 * t["Positive, significant"] / n_fit
+    t["pct_sig_negative"] = 100 * t["Negative, significant"] / n_fit
+
+
 def save_individual_correl_tables(cls_long, files_long, out_path):
     """Per-unit (recording, or file with REC_SIG_RULE = 'file') and per-file
     rows plus class counts (all units / by animal) -> `out_path` (.xlsx)."""
@@ -2329,10 +2354,7 @@ def save_individual_correl_tables(cls_long, files_long, out_path):
     by_animal = (cls_long.groupby(["Measure", "Animal"])["Category"].value_counts()
                          .unstack(fill_value=0).reindex(columns=cats, fill_value=0))
     for t in (overall, by_animal):
-        t[n_col] = t[cats].sum(axis=1)
-        t["pct_slope_positive"] = 100 * (t["Positive, significant"] + t["Positive, n.s."]) / t[n_col]
-        t["pct_sig_positive"] = 100 * t["Positive, significant"] / t[n_col]
-        t["pct_sig_negative"] = 100 * t["Negative, significant"] / t[n_col]
+        _add_fitted_pcts(t, cats, n_col)
     file_cols = ["Measure", "Session", "Animal", "Recording", "beta1", "beta1_se", "intercept",
                  "r", "r2", "pvalue", "k_files", "alpha_bonf", "significant", "n_bins", "Category"]
     with pd.ExcelWriter(out_path) as xw:
@@ -2360,8 +2382,8 @@ def save_individual_correl_tables(cls_long, files_long, out_path):
 #           files treated as independent;
 #         * linear mixed model beta1 ~ 1 + (1 | Recording), which allows for
 #           files of one recording (same running-speed trace) being alike.
-#   IndividualCorrel_PercentPositive_Files.png   the 5 slope classes as % of all
-#       analysed files (not-fitted files included), all + by animal; each file
+#   IndividualCorrel_PercentPositive_Files.png   the 4 slope classes as % of the
+#       fitted files (not-fitted files excluded), all + by animal; each file
 #       classed by its own slope sign and its own p < INDIV_ALPHA / k.
 #   IndividualCorrel_FileClasses.xlsx   per-file rows and class counts.
 # Only INDIV_MEASURES (Frequency, PowerdB). Re-draw from the saved parquet with
@@ -2527,10 +2549,7 @@ def run_recfile_stats(files_long, out_dir=None):
             for name, keys in (("counts_all_files", ["Measure"]), ("counts_by_animal", ["Measure", "Animal"])):
                 t = (cls_f.groupby(keys)["Category"].value_counts().unstack(fill_value=0)
                           .reindex(columns=cats, fill_value=0))
-                t["n_files"] = t[cats].sum(axis=1)
-                t["pct_slope_positive"] = 100 * (t["Positive, significant"] + t["Positive, n.s."]) / t["n_files"]
-                t["pct_sig_positive"] = 100 * t["Positive, significant"] / t["n_files"]
-                t["pct_sig_negative"] = 100 * t["Negative, significant"] / t["n_files"]
+                _add_fitted_pcts(t, cats, "n_files")
                 t.reset_index().to_excel(xw, sheet_name=name, index=False)
                 if name == "counts_all_files":
                     print(t.to_string())
@@ -3314,8 +3333,8 @@ def _cmp_modulation(comps, recs, out_dir, tables):
                                    for g in c.order])
         ax.set_title(titles[col], fontsize=10, weight='bold')
         if i == 0:
-            ax.set_ylabel(f"% of {unit_name()}", fontsize=10)
-        return [plt.Rectangle((0, 0), 1, 1, color=color, label=cat) for cat, color in CORREL_CATEGORIES]
+            ax.set_ylabel(f"% of fitted {unit_name()}", fontsize=10)
+        return [plt.Rectangle((0, 0), 1, 1, color=color, label=cat) for cat, color in FITTED_CATEGORIES]
 
     def info_classes(c):
         lines = []
