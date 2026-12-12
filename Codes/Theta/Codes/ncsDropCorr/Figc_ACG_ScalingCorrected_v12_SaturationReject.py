@@ -39,7 +39,10 @@ SpeedSpectrogram_v2.m): timestamp-anchored .ncs loading -> resample to 1 kHz
 -> mains notch -> wavelet denoising (only if APPLY_WAVELET_DENOISE; off by default,
 since it leaves <20 Hz unchanged) -> linear detrend -> outlier fill, then the
 100 Hz low-pass. The epoch-wise delta/theta (only if REJECT_DELTATHETA_EPOCHS)
-and peak-to-peak MAD rejection still run on the cleaned epochs.
+and peak-to-peak MAD rejection still run on the cleaned epochs. The loading,
+resampling, notch and raw-sample saturation detection come from the file's
+preprocessed copy (LFP_Preprocess.py, saved next to the .ncs), which gives the
+same values as doing them here.
 
 ACG input (v10): the reference-sinusoid matching runs on a separate copy of the
 cleaned trace, zero-phase band-passed to ACG_BANDPASS_HZ (1-20 Hz, the span of
@@ -116,6 +119,7 @@ NCS_REPAIR_DIR = r'C:\Runita\NMR\Mole-Rat_PlaceCell\Codes\Theta\Codes\ncsDropCor
 if NCS_REPAIR_DIR not in sys.path:
     sys.path.insert(0, NCS_REPAIR_DIR)
 from ncs_repair import load_repaired_uv, record_lengths, find_runs
+import LFP_Preprocess as lfp_pre  # preprocessed .ncs copies: repair, saturation, FS_ACG, notch
 from NcsFileList_Utils import listed_ncs_files
 import PlotLayout_Utils as plu    # shared y-range of the animal-controlled plots, % labels on bars
 
@@ -389,30 +393,31 @@ def read_ncs_input_range(fpath):
     return float(m.group(1)) if m else None
 
 
-def load_ncs(fpath):
-    """Read a Neuralynx .ncs file onto a uniform, timestamp-anchored NATIVE_FS grid
-    (ncs_repair.py): valid samples only, missing samples interpolated.
+def load_ncs(fpath, fs_acg=FS_ACG):
+    """The file's preprocessed copy (LFP_Preprocess.py; made and saved next to the
+    .ncs if missing or out of date): the .ncs read onto a uniform, timestamp-
+    anchored NATIVE_FS grid (ncs_repair.py: valid samples only, missing samples
+    interpolated), resampled to `fs_acg` and notched at LINE_HARMONICS (NOTCH_Q).
 
     Returns
     -------
-    lfp     : ndarray  repaired trace in microvolts (uV)
+    lfp     : ndarray  preprocessed trace at fs_acg, in microvolts (uV)
     records : dict -- 'start_us' (UNIX timestamp of the first sample, same clock
               as the tracking .csv), per-record arrays 'start' (index of the
-              record's first sample in `lfp`) and 'nvalid', and this file's
-              header values 'ad_bit_volts' (V/count) and 'input_range_uv' (uV,
-              None if absent).
+              record's first sample in the NATIVE_FS trace) and 'nvalid', and
+              this file's header values 'ad_bit_volts' (V/count) and
+              'input_range_uv' (uV, None if absent).
+    pre     : LFP_Preprocess.PreprocessedLFP -- also gives the raw NATIVE_FS
+              clipped samples (pre.saturated_native).
     """
-    ad_bit_volts = read_ncs_adbitvolts(fpath)
-    lfp, start_us = load_repaired_uv(fpath, ad_bit_volts)
-    data = np.memmap(fpath, dtype=ncs_dtype, mode='r', offset=16 * 1024)
-    start = np.round((np.asarray(data['timestamp']).astype(np.int64) - start_us)
-                     * NATIVE_FS / 1e6).astype(np.int64)
-    records = {'start_us':       start_us,
-               'start':          start,
-               'nvalid':         record_lengths(data['params']),
-               'ad_bit_volts':   ad_bit_volts,
-               'input_range_uv': read_ncs_input_range(fpath)}
-    return lfp, records
+    pre = lfp_pre.load_preprocessed(fpath, fs_out=fs_acg, line_harmonics=LINE_HARMONICS,
+                                    notch_q=NOTCH_Q)
+    records = {'start_us':       pre.start_us,
+               'start':          pre.record_starts(NATIVE_FS),
+               'nvalid':         pre.rec_nvalid,
+               'ad_bit_volts':   pre.ad_bit_volts,
+               'input_range_uv': pre.input_range_uv}
+    return pre.lfp, records, pre
 
 
 def saturated_samples(lfp_uv, input_range_uv, ad_bit_volts, tol_steps=SATURATION_TOL_STEPS):
@@ -506,12 +511,10 @@ def fill_outliers(x, window=OUTLIER_WINDOW, thresh=OUTLIER_THRESH, chunk=20000):
 
 
 def clean_lfp(lfp, fs_acg):
-    """Native-rate repaired trace (uV) -> fs_acg -> notch -> wavelet denoise (if
-    APPLY_WAVELET_DENOISE) -> detrend -> outlier fill (-> median filter ->
-    Savitzky-Golay, if APPLY_SMOOTHING) -> low-pass. Returns the cleaned trace and
-    the fraction of samples outlier-filled."""
-    lfp = signal.resample_poly(lfp, int(fs_acg), int(NATIVE_FS))
-    lfp = notch_filter(lfp, fs_acg, LINE_HARMONICS, NOTCH_Q)
+    """Preprocessed trace (load_ncs: repaired -> fs_acg -> notch, uV) -> wavelet
+    denoise (if APPLY_WAVELET_DENOISE) -> detrend -> outlier fill (-> median filter
+    -> Savitzky-Golay, if APPLY_SMOOTHING) -> low-pass. Returns the cleaned trace
+    and the fraction of samples outlier-filled."""
     if APPLY_WAVELET_DENOISE:
         lfp = denoise_wavelet(lfp)
     lfp = detrend_signal(lfp, dtype='linear')
@@ -1136,9 +1139,9 @@ def process_ncs_for_acg(fpath, freq_range=ACG_FREQ_RANGE, freq_resolution=ACG_FR
     columns plus 'movement', 'median_speed_cms', 'epoch_index' and
     'epoch_start_us'.
     """
-    lfp, records = load_ncs(fpath)
-    # clipped samples are found on the raw native-rate trace, before any filtering
-    sat_native = saturated_samples(lfp, records['input_range_uv'], records['ad_bit_volts'])
+    lfp, records, pre = load_ncs(fpath, fs_acg)
+    # clipped samples of the raw native-rate trace, found before any filtering
+    sat_native = pre.saturated_native(SATURATION_TOL_STEPS)
     lfp, outlier_frac = clean_lfp(lfp, fs_acg)
     print(f'    noise cleaning: {100 * outlier_frac:.2f}% samples outlier-filled')
 
@@ -1203,7 +1206,7 @@ def get_epoch_waveform(fpath, epoch_index, epoch_sec=EPOCH_SEC, fs_acg=FS_ACG):
     (plot_example_epoch). `fpath` + `epoch_index` should come from the 'file' /
     'epoch_index' columns of a process_ncs_for_acg results row.
     """
-    lfp, _ = load_ncs(fpath)
+    lfp, _, _ = load_ncs(fpath, fs_acg)
     lfp, _ = clean_lfp(lfp, fs_acg)
     lfp = bandpass_filter(lfp, fs_acg)
     nperseg = int(round(fs_acg * epoch_sec))
@@ -2370,6 +2373,10 @@ def save_run_metadata(meta_dir=META_DIR):
         'FIGURE_DIR':               FIGURE_DIR,
         # ---- acquisition ----
         'NATIVE_FS':                NATIVE_FS,
+        'lfp_preprocessing':        'LFP_Preprocess.py copy next to each .ncs (<name>_LFPpre_<FS_ACG>Hz.npz): '
+                                    'repaired, resampled to FS_ACG, notched; raw 32 kHz samples near the ADC '
+                                    'limit for the saturation check',
+        'lfp_preprocess_version':   lfp_pre.CACHE_VERSION,
         'ADBitVolts':               'per-file, from .ncs header (-ADBitVolts)',
         'ADBITVOLTS_NO_HEADER':     ADBITVOLTS_NO_HEADER,
         'ncs_dtype':                str(ncs_dtype),

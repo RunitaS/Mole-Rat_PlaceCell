@@ -60,6 +60,7 @@ NCS_REPAIR_DIR = r'C:\Runita\NMR\Mole-Rat_PlaceCell\Codes\Theta\Codes\ncsDropCor
 if NCS_REPAIR_DIR not in sys.path:
     sys.path.insert(0, NCS_REPAIR_DIR)
 from ncs_repair import load_repaired_uv
+import LFP_Preprocess as lfp_pre  # preprocessed .ncs copies: repair, saturation, fs_down, notch
 from NcsFileList_Utils import listed_ncs_files
 
 
@@ -262,13 +263,17 @@ def load_clean_lfp(fpath):
     returned trace is at start_us + i * 1e6 / fs_down.
 
     Also returns the time (s from the LFP start) of every raw sample at the ADC limit,
-    found before filtering rounds it off, and the fraction of samples outlier-filled."""
-    adbitvolts = read_ncs_adbitvolts(fpath)
-    lfp, start_us = load_repaired_uv(fpath, adbitvolts)
-    adc_limit_uv = np.iinfo(np.int16).max * adbitvolts * 1e6
-    saturated_s = np.flatnonzero(np.abs(lfp) >= SATURATION_FRAC * adc_limit_uv) / fs
-    lfp = signal.resample_poly(lfp, fs_down, fs)
-    lfp = notch_filter(lfp, fs_down, LINE_HARMONICS, NOTCH_Q)
+    found before filtering rounds it off, and the fraction of samples outlier-filled.
+
+    The repaired, resampled and notched trace and the raw samples near the ADC limit
+    come from the file's preprocessed copy (LFP_Preprocess.py; made and saved next to
+    the .ncs if missing) -- the same values as loading and filtering the .ncs here."""
+    pre = lfp_pre.load_preprocessed(fpath, fs_out=fs_down, line_harmonics=LINE_HARMONICS,
+                                    notch_q=NOTCH_Q)
+    start_us = pre.start_us
+    adc_limit_uv = np.iinfo(np.int16).max * pre.ad_bit_volts * 1e6
+    saturated_s = pre.native_indices_at_or_above(SATURATION_FRAC * adc_limit_uv) / fs
+    lfp = pre.lfp
     lfp = denoise_wavelet(lfp)
     lfp = signal.detrend(lfp, type=DETREND_TYPE)
     lfp, is_outlier = fill_outliers(lfp)

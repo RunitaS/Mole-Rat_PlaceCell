@@ -73,6 +73,7 @@ NCS_REPAIR_DIR = r'C:\Runita\NMR\Mole-Rat_PlaceCell\Codes\Theta\Codes\ncsDropCor
 if NCS_REPAIR_DIR not in sys.path:
     sys.path.insert(0, NCS_REPAIR_DIR)
 from ncs_repair import load_repaired_uv
+import LFP_Preprocess as lfp_pre  # preprocessed .ncs copies: repair, saturation, FS_ACG, notch
 from NcsFileList_Utils import listed_ncs_files
 import PlotLayout_Utils as plu    # % labels on bars
 
@@ -266,6 +267,16 @@ def load_ncs(fpath):
                                 epochs to running speed.
     """
     return load_repaired_uv(fpath, read_ncs_adbitvolts(fpath))
+
+
+def load_preprocessed_lfp(fpath, fs_acg=FS_ACG):
+    """The file's preprocessed copy (LFP_Preprocess.py; made and saved next to the
+    .ncs if missing or out of date): the repaired trace resampled to `fs_acg` and
+    notched at LINE_HARMONICS -- the same values as load_ncs -> resample_poly ->
+    notch_filter. Returns (lfp in uV at fs_acg, start_timestamp in us)."""
+    pre = lfp_pre.load_preprocessed(fpath, fs_out=fs_acg, line_harmonics=LINE_HARMONICS,
+                                    notch_q=NOTCH_Q)
+    return pre.lfp, pre.start_us
 
 
 def notch_filter(x, fs_hz, freqs, Q=30.0):
@@ -843,9 +854,7 @@ def process_ncs_for_acg(fpath, freq_range=ACG_FREQ_RANGE, freq_resolution=ACG_FR
     Returns a DataFrame (one row per epoch) with the quantify_xcorr_epochs
     columns plus 'movement', 'median_speed_cms', and 'epoch_index'.
     """
-    lfp, lfp_start_us = load_ncs(fpath)
-    lfp = signal.resample_poly(lfp, int(fs_acg), int(NATIVE_FS))
-    lfp = notch_filter(lfp, fs_acg, LINE_HARMONICS, NOTCH_Q)
+    lfp, lfp_start_us = load_preprocessed_lfp(fpath, fs_acg)   # repaired -> fs_acg -> notch
     lfp = detrend_signal(lfp, dtype='linear')
     lfp = lowpass_filter(lfp, fs_acg, LOWPASS_CUTOFF_HZ, LOWPASS_ORDER)
 
@@ -887,9 +896,7 @@ def get_epoch_waveform(fpath, epoch_index, epoch_sec=EPOCH_SEC, fs_acg=FS_ACG):
     come from the 'file' / 'epoch_index' columns of a process_ncs_for_acg
     results row.
     """
-    lfp, _ = load_ncs(fpath)
-    lfp = signal.resample_poly(lfp, int(fs_acg), int(NATIVE_FS))
-    lfp = notch_filter(lfp, fs_acg, LINE_HARMONICS, NOTCH_Q)
+    lfp, _ = load_preprocessed_lfp(fpath, fs_acg)   # repaired -> fs_acg -> notch
     lfp = detrend_signal(lfp, dtype='linear')
     lfp = lowpass_filter(lfp, fs_acg, LOWPASS_CUTOFF_HZ, LOWPASS_ORDER)
     nperseg = int(round(fs_acg * epoch_sec))

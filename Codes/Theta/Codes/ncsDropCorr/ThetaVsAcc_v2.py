@@ -183,6 +183,7 @@ NCS_REPAIR_DIR = r'C:\Runita\NMR\Mole-Rat_PlaceCell\Codes\Theta\Codes\ncsDropCor
 if NCS_REPAIR_DIR not in sys.path:
     sys.path.insert(0, NCS_REPAIR_DIR)
 from ncs_repair import load_repaired_uv, open_ncs, find_runs
+import LFP_Preprocess as lfp_pre  # preprocessed .ncs copies: repair, saturation, FS_LFP, notch
 from NcsFileList_Utils import listed_ncs_files, listed_copies, natural_key
 import ThetaFilter_Utils as tfu   # ACG theta labels, ACG-grid time bins (shared with ThetaVsSpeed_v10)
 
@@ -579,14 +580,13 @@ def compute_velocity_from_position(csv_path):
     return time_us, speed
 
 
-def clean_lfp(raw_lfp, fs_native=NATIVE_FS, fs_target=FS_LFP):
-    """Resample -> notch -> detrend -> low-pass, same pipeline/order as
-    ACG_theta_continuity_TT_Thresholded_EDmin_LFPclean_v3.py's
-    process_ncs_for_acg."""
-    lfp = signal.resample_poly(raw_lfp, int(fs_target), int(fs_native))
-    lfp = notch_filter(lfp, fs_target, LINE_HARMONICS, NOTCH_Q)
+def clean_lfp(lfp, fs=FS_LFP):
+    """Detrend -> low-pass of the preprocessed trace (LFP_Preprocess.py: repaired,
+    resampled to FS_LFP, notched at LINE_HARMONICS) -- the rest of the resample ->
+    notch -> detrend -> low-pass pipeline of
+    ACG_theta_continuity_TT_Thresholded_EDmin_LFPclean_v3.py's process_ncs_for_acg."""
     lfp = detrend_signal(lfp, dtype='linear')
-    lfp = lowpass_filter(lfp, fs_target, LOWPASS_CUTOFF_HZ, LOWPASS_ORDER)
+    lfp = lowpass_filter(lfp, fs, LOWPASS_CUTOFF_HZ, LOWPASS_ORDER)
     return lfp
 
 
@@ -875,11 +875,15 @@ def process_ncs_session(fpath):
     Returns (per-time-bin DataFrame, every bin kept with its Theta flag,
     saturation summary dict, theta-filter summary dict).
     """
-    raw_lfp, lfp_start_us, ad_bit_volts = load_ncs(fpath)
-    # clipped samples are found on the raw native-rate trace, before any filtering
-    input_range_uv = read_ncs_input_range(fpath)
-    sat_native = saturated_samples(raw_lfp, input_range_uv, ad_bit_volts)
-    lfp = clean_lfp(raw_lfp)
+    # the file's preprocessed copy (LFP_Preprocess.py; made and saved if missing):
+    # repaired trace resampled to FS_LFP and notched, plus its raw 32 kHz samples
+    # near the ADC limit
+    pre = lfp_pre.load_preprocessed(fpath, fs_out=FS_LFP, line_harmonics=LINE_HARMONICS,
+                                    notch_q=NOTCH_Q)
+    lfp_start_us, ad_bit_volts, input_range_uv = pre.start_us, pre.ad_bit_volts, pre.input_range_uv
+    # clipped samples of the raw native-rate trace, found before any filtering
+    sat_native = pre.saturated_native(SATURATION_TOL_STEPS)
+    lfp = clean_lfp(pre.lfp)
     near_clip = near_clip_mask(sat_native, len(lfp))
     if not REJECT_SATURATED_BINS:
         near_clip = np.zeros(len(lfp), dtype=bool)

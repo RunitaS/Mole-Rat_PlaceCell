@@ -44,6 +44,7 @@ NCS_REPAIR_DIR = r'C:\Runita\NMR\Mole-Rat_PlaceCell\Codes\Theta\Codes\ncsDropCor
 if NCS_REPAIR_DIR not in sys.path:
     sys.path.insert(0, NCS_REPAIR_DIR)
 from ncs_repair import load_repaired_uv
+import LFP_Preprocess as lfp_pre  # preprocessed .ncs copies: repair, saturation, fs_down, notch
 from NcsFileList_Utils import listed_ncs_files
 
 
@@ -482,10 +483,16 @@ def process_animal(label, folder):
     for fpath in ncs_files:
         rel = os.path.relpath(fpath, folder)
         try:
-            lfp, lfp_start_us, adbitvolts = load_ncs(fpath)
-            lfp = signal.resample_poly(lfp, fs_down, fs)
             if APPLY_TIME_NOTCH:
-                lfp = notch_filter(lfp, fs_down, LINE_HARMONICS, NOTCH_Q)
+                # the file's preprocessed copy (LFP_Preprocess.py; made and saved if
+                # missing): repaired -> fs_down -> notch, as load_ncs -> resample_poly
+                # -> notch_filter would give
+                pre = lfp_pre.load_preprocessed(fpath, fs_out=fs_down,
+                                                line_harmonics=LINE_HARMONICS, notch_q=NOTCH_Q)
+                lfp, lfp_start_us, adbitvolts = pre.lfp, pre.start_us, pre.ad_bit_volts
+            else:
+                lfp, lfp_start_us, adbitvolts = load_ncs(fpath)
+                lfp = signal.resample_poly(lfp, fs_down, fs)
             if APPLY_TIME_DETREND:
                 lfp = detrend_signal(lfp, dtype=DETREND_TYPE)
 

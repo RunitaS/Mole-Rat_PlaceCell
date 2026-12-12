@@ -34,6 +34,7 @@ NCS_REPAIR_DIR = r'C:\Runita\NMR\Mole-Rat_PlaceCell\Codes\Theta\Codes\ncsDropCor
 if NCS_REPAIR_DIR not in sys.path:
     sys.path.insert(0, NCS_REPAIR_DIR)
 from ncs_repair import load_repaired_uv
+import LFP_Preprocess as lfp_pre  # preprocessed .ncs copies: repair, saturation, 1 kHz, notch
 from NcsFileList_Utils import listed_ncs_files
 
 
@@ -65,6 +66,8 @@ FIGURE_DIR = os.path.join(OUTPUT_DIR, 'figures')            # summary figures
 # ---- Acquisition / PSD ----
 fs      = 32000  # original sampling rate (Hz)
 fs_down = 500    # target sampling rate after downsampling
+# Rate of the preprocessed copy (LFP_Preprocess.py) that is resampled to fs_down
+PREPROCESSED_FS = 1000
 nperseg = int(2 * fs_down)  # 2 s epochs (1000 samples at 1000 Hz) -> df = 0.5 Hz
 # V per ADC count is read from each file's own header (-ADBitVolts, see
 # read_ncs_adbitvolts): it follows the recording's InputRange, which differs
@@ -449,10 +452,17 @@ def process_animal(label, folder):
     for fpath in ncs_files:
         rel = os.path.relpath(fpath, folder)
         try:
-            lfp, lfp_start_us = load_ncs(fpath)
-            lfp = signal.resample_poly(lfp, fs_down, fs)
             if APPLY_TIME_NOTCH:
-                lfp = notch_filter(lfp, fs_down, LINE_HARMONICS, NOTCH_Q)
+                # the file's preprocessed copy (LFP_Preprocess.py; made and saved if
+                # missing): repaired -> PREPROCESSED_FS -> notch at LINE_HARMONICS,
+                # then resampled to fs_down (before: repaired -> fs_down -> notch)
+                pre = lfp_pre.load_preprocessed(fpath, fs_out=PREPROCESSED_FS,
+                                                line_harmonics=LINE_HARMONICS, notch_q=NOTCH_Q)
+                lfp, lfp_start_us = pre.lfp, pre.start_us
+                lfp = signal.resample_poly(lfp, fs_down, PREPROCESSED_FS)
+            else:
+                lfp, lfp_start_us = load_ncs(fpath)
+                lfp = signal.resample_poly(lfp, fs_down, fs)
             if APPLY_TIME_DETREND:
                 lfp = detrend_signal(lfp, dtype=DETREND_TYPE)
 

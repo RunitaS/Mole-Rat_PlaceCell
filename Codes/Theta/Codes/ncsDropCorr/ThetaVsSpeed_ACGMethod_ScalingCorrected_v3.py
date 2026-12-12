@@ -265,12 +265,17 @@ def load_clean_lfp(fpath):
     ACG_Utils.load_clean_lfp when ACG_Utils has it; otherwise the same steps
     ACG_Utils.process_ncs_for_acg / get_epoch_waveform apply (resample to
     FS_ACG -> notch LINE_HARMONICS -> linear detrend), built from ACG_Utils'
-    own functions and settings."""
+    own functions and settings. The resampled, notched trace comes from the
+    file's preprocessed copy (ACG_Utils.load_preprocessed_lfp, LFP_Preprocess.py)
+    when ACG_Utils has it."""
     if hasattr(acg, 'load_clean_lfp'):
         return acg.load_clean_lfp(fpath)
-    lfp, start_us = acg.load_ncs(fpath)
-    lfp = resample_poly(lfp, int(acg.FS_ACG), int(acg.NATIVE_FS))
-    lfp = acg.notch_filter(lfp, acg.FS_ACG, acg.LINE_HARMONICS, acg.NOTCH_Q)
+    if hasattr(acg, 'load_preprocessed_lfp'):
+        lfp, start_us = acg.load_preprocessed_lfp(fpath, acg.FS_ACG)
+    else:
+        lfp, start_us = acg.load_ncs(fpath)
+        lfp = resample_poly(lfp, int(acg.FS_ACG), int(acg.NATIVE_FS))
+        lfp = acg.notch_filter(lfp, acg.FS_ACG, acg.LINE_HARMONICS, acg.NOTCH_Q)
     lfp = acg.detrend_signal(lfp, dtype='linear')
     return lfp, start_us
 
