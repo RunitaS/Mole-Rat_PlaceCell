@@ -33,6 +33,12 @@ fits (FileSlopes_<measure> with t-test / Wilcoxon / LMM on the slopes; %
 positive, both-significant and all-files-significant figures).
 StndAln_ThetaVsSpeed_DunnFig3.py runs the v12 analysis on a saved per-time-bin
 parquet; StndAln_ThetaVsSpeed_DunnFig3_AllFiles.py only the summary figures.
+Place-cell speed-modulation method (14 Dec 2026; section "Speed vs. theta:
+place-cell speed-modulation method"): the binned and continuous strategies of
+PlaceCell_Main_v22.py's _compute_speed_modulation, per file, without its
+shuffle, kept apart -> OUTPUT_DIR/PC_bin and OUTPUT_DIR/PC_cont (per-file
+tables + the Dunn-style summary figures of each strategy).
+StndAln_ThetaVsSpeed_PCSpeedMod.py runs only this on the saved parquet.
 
 Preprocessing carried over from v11 and earlier versions:
   * Immobility: time bins with running speed below MIN_SPEED_CMS (4 cm/s) are
@@ -84,7 +90,7 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 from scipy.ndimage import gaussian_filter1d
-from scipy.stats import linregress, ttest_1samp, wilcoxon
+from scipy.stats import linregress, pearsonr, ttest_1samp, wilcoxon
 import statsmodels.formula.api as smf
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as path_effects
@@ -294,7 +300,6 @@ def read_ncs_adbitvolts(fpath):
     if m is None:
         raise ValueError('No -ADBitVolts entry in the .ncs header.')
     return float(m.group(1))
-
 
 def read_ncs_input_range(fpath):
     """Amplifier input range (uV) from the '-InputRange' line of the .ncs header,
@@ -1597,9 +1602,10 @@ def _all_files_limits(fit_ep, imm_ep, fits, col):
     return x_max + 1, (lo - pad, hi + pad)
 
 
-def draw_all_files_panel(ax, fit_ep, imm_ep, fits, col, ylabel, ylim, x_max, rng):
+def draw_all_files_panel(ax, fit_ep, imm_ep, fits, col, ylabel, ylim, x_max, rng, speed_lines=None):
     """Every epoch of `fit_ep` / `imm_ep` and every file's OLS line of `fits`
-    (measure `col`) on `ax`. Returns the number of epochs outside `ylim`."""
+    (measure `col`) on `ax`; dotted vertical lines at `speed_lines` (default
+    [DUNN_MIN_SPEED_CMS]). Returns the number of epochs outside `ylim`."""
     yi = imm_ep[["Speed", col]].dropna()
     ax.scatter(yi["Speed"], yi[col], s=DUNN_ALL_EPOCH_SIZE, color=DUNN_IMMOBILE_COLOR, linewidths=0,
                alpha=DUNN_ALL_IMMOBILE_ALPHA, rasterized=True, zorder=1)
@@ -1618,7 +1624,9 @@ def draw_all_files_panel(ax, fit_ep, imm_ep, fits, col, ylabel, ylim, x_max, rng
                     solid_capstyle='round', zorder=4 if sig else 3,
                     path_effects=_sig_line_effects() if sig else None)
 
-    ax.axvline(DUNN_MIN_SPEED_CMS, color='#707070', linestyle=':', linewidth=1, zorder=0)
+    for xv in (speed_lines if speed_lines is not None else [DUNN_MIN_SPEED_CMS]):
+        if xv < x_max:
+            ax.axvline(xv, color='#707070', linestyle=':', linewidth=1, zorder=0)
     ax.set_xlim(0, x_max)
     ax.set_ylim(*ylim)
     ax.set_xlabel("Speed (cm s⁻¹)", fontsize=11)
@@ -1636,20 +1644,21 @@ def _slope_text(f, name, unit):
             f"significant +{int((sig & (f['beta1'] > 0)).sum())} / −{int((sig & (f['beta1'] <= 0)).sum())}")
 
 
-def _all_files_legend(animals, n_files):
+def _all_files_legend(animals, n_files, spec=None):
     """(handles, labels): per animal its epoch and line colour side by side,
     then the immobile epochs and the two line styles."""
+    spec = _fig_spec(spec)
     h, lab = [], []
     for a in animals:
         h.append((plt.Line2D([], [], ls='', marker='o', ms=6, mfc=animal_color(a), mec='none'),
                   plt.Line2D([], [], color=dunn_line_color(a), lw=2)))
         lab.append(f"{a} ({n_files.get(a, 0)} files)")
     h.append(plt.Line2D([], [], ls='', marker='o', ms=6, mfc=DUNN_IMMOBILE_COLOR, mec='none'))
-    lab.append(f"< {DUNN_MIN_SPEED_CMS:g} cm/s (not in the fits)")
+    lab.append(spec["gray_label"])
     h.append(plt.Line2D([], [], color='0.45', lw=DUNN_LINE_W))
-    lab.append("file OLS line, n.s.")
+    lab.append(f"{spec['line_name']}, n.s.")
     h.append(plt.Line2D([], [], color='0.45', lw=DUNN_SIG_LINE_W, path_effects=_sig_line_effects()))
-    lab.append(f"file OLS line, p < {DUNN_ALPHA:g} / k")
+    lab.append(f"{spec['line_name']}, p < {DUNN_ALPHA:g} / k")
     return h, lab
 
 
@@ -1683,18 +1692,64 @@ def _all_files_method_lines(n_out):
     ]
 
 
-def plot_dunn_all_files(fit_ep, imm_ep, fits, out_path):
-    """DunnFig3_AllFiles.png: one panel per DUNN_MEASURES measure, every file
-    together (see the section header)."""
+def _dunn_percent_lines():
+    return [
+        f"Per-file OLS of {DUNN_SPEED_BIN_WIDTH_CMS:g} cm/s speed-bin medians (Dunn et al. 2022 Fig. 3; bins from "
+        f"{DUNN_MIN_SPEED_CMS:g} cm/s, epochs above the file's {DUNN_SPEED_UPPER_PCTILE:g}th percentile of moving "
+        f"speed dropped; files with < {DUNN_MIN_FIT_BINS} speed bins are not fitted). A file is significant if its "
+        f"slope p < {DUNN_ALPHA:g} / k (k = fitted files of its recording);",
+        "unit = file: every file counted on its own; sign = sign of the file's own slope.",
+    ]
+
+
+def dunn_figure_spec():
+    """What the summary figures of this section show and say (the defaults:
+    the Dunn et al. fits). The place-cell method passes its own (pc_figure_spec):
+      measures          (column, title, y label, unit) per panel / bar
+      speed_lines       dotted vertical lines (cm/s) on the scatter panels
+      gray_label        legend label of the gray points (not in the fits)
+      line_name         legend name of a file's fitted line
+      method_name       in the all-files suptitles
+      short_name        added to the other titles ('' = nothing added)
+      all_files_lines   n_out -> method text under the all-files figures
+      percent_lines     method text under the % classes figure
+      slope_name        'Significant file = file with <slope_name> p < ...'"""
+    return {
+        "measures": DUNN_MEASURES,
+        "speed_lines": [DUNN_MIN_SPEED_CMS],
+        "gray_label": f"< {DUNN_MIN_SPEED_CMS:g} cm/s (not in the fits)",
+        "line_name": "file OLS line",
+        "method_name": "Dunn et al. 2022 Fig. 3 method",
+        "short_name": "",
+        "all_files_lines": _all_files_method_lines,
+        "percent_lines": _dunn_percent_lines(),
+        "slope_name": "OLS slope",
+    }
+
+
+def _fig_spec(spec):
+    return spec if spec is not None else dunn_figure_spec()
+
+
+def _with_short_name(title, spec, sep="\n"):
+    return f"{title}{sep}{spec['short_name']}" if spec["short_name"] else title
+
+
+def plot_dunn_all_files(fit_ep, imm_ep, fits, out_path, spec=None):
+    """DunnFig3_AllFiles.png: one panel per measure (spec, default
+    dunn_figure_spec), every file together (see the section header)."""
+    spec = _fig_spec(spec)
+    measures = spec["measures"]
     rng = np.random.default_rng(DUNN_ALL_SEED)
     animals = ordered_animals(fits["Animal"])
     n_files = fits.drop_duplicates("Session").groupby("Animal").size().to_dict()
-    fig, axes = plt.subplots(1, len(DUNN_MEASURES), figsize=(6.2 * len(DUNN_MEASURES), 5.0))
+    fig, axes = plt.subplots(1, len(measures), figsize=(6.2 * len(measures), 5.0))
     axes = np.atleast_1d(axes)
     stats, n_out = [], []
-    for ax, (col, title, ylabel, unit) in zip(axes, DUNN_MEASURES):
+    for ax, (col, title, ylabel, unit) in zip(axes, measures):
         x_max, ylim = _all_files_limits(fit_ep, imm_ep, fits, col)
-        n = draw_all_files_panel(ax, fit_ep, imm_ep, fits, col, ylabel, ylim, x_max, rng)
+        n = draw_all_files_panel(ax, fit_ep, imm_ep, fits, col, ylabel, ylim, x_max, rng,
+                                 speed_lines=spec["speed_lines"])
         f = fits[(fits["measure"] == col) & fits["beta1"].notna()]
         n_nf = int((fits["measure"] == col).sum()) - len(f)
         ax.set_title(f"{title} vs. speed\n{len(f)} fitted files ({n_nf} not fitted), "
@@ -1703,31 +1758,34 @@ def plot_dunn_all_files(fit_ep, imm_ep, fits, out_path):
         stats.append(f"{title}  —  " + _slope_text(f, "all files", unit))
         stats += ["      " + _slope_text(f[f["Animal"] == a], a, unit)
                   for a in animals if (f["Animal"] == a).any()]
-    fig.suptitle("Theta vs. running speed: every file (Dunn et al. 2022 Fig. 3 method)",
+    fig.suptitle(f"Theta vs. running speed: every file ({spec['method_name']})",
                  fontsize=13, weight='bold')
     fig.tight_layout()
-    _legend_and_text_below(fig, axes, _all_files_legend(animals, n_files), ncol=len(animals) + 3,
-                           lines=stats + [""] + _all_files_method_lines(n_out))
+    _legend_and_text_below(fig, axes, _all_files_legend(animals, n_files, spec), ncol=len(animals) + 3,
+                           lines=stats + [""] + spec["all_files_lines"](n_out))
     fig.savefig(out_path, dpi=250, bbox_inches='tight', pad_inches=0.2)
     plt.close(fig)
 
 
-def plot_dunn_all_files_by_animal(fit_ep, imm_ep, fits, out_path):
-    """DunnFig3_AllFiles_ByAnimal.png: rows = DUNN_MEASURES, columns = animals;
+def plot_dunn_all_files_by_animal(fit_ep, imm_ep, fits, out_path, spec=None):
+    """DunnFig3_AllFiles_ByAnimal.png: rows = measures (spec), columns = animals;
     a row's axes are those of DunnFig3_AllFiles.png."""
+    spec = _fig_spec(spec)
+    measures = spec["measures"]
     rng = np.random.default_rng(DUNN_ALL_SEED)
     animals = ordered_animals(fits["Animal"])
     n_files = fits.drop_duplicates("Session").groupby("Animal").size().to_dict()
-    fig, axes = plt.subplots(len(DUNN_MEASURES), len(animals),
-                             figsize=(4.0 * len(animals), 3.9 * len(DUNN_MEASURES)), squeeze=False)
+    fig, axes = plt.subplots(len(measures), len(animals),
+                             figsize=(4.0 * len(animals), 3.9 * len(measures)), squeeze=False)
     n_out = []
-    for i, (col, title, ylabel, _unit) in enumerate(DUNN_MEASURES):
+    for i, (col, title, ylabel, _unit) in enumerate(measures):
         x_max, ylim = _all_files_limits(fit_ep, imm_ep, fits, col)
         n_tot = 0
         for j, a in enumerate(animals):
             ax = axes[i, j]
             n_tot += draw_all_files_panel(ax, fit_ep[fit_ep["Animal"] == a], imm_ep[imm_ep["Animal"] == a],
-                                          fits[fits["Animal"] == a], col, ylabel, ylim, x_max, rng)
+                                          fits[fits["Animal"] == a], col, ylabel, ylim, x_max, rng,
+                                          speed_lines=spec["speed_lines"])
             f = fits[(fits["measure"] == col) & (fits["Animal"] == a) & fits["beta1"].notna()]
             sig = f["significant"].astype(bool)
             ax.set_title(f"{a}: {title}\n{len(f)} fitted files; significant "
@@ -1735,14 +1793,14 @@ def plot_dunn_all_files_by_animal(fit_ep, imm_ep, fits, out_path):
                          fontsize=10)
             if j:
                 ax.set_ylabel("")
-            if i < len(DUNN_MEASURES) - 1:
+            if i < len(measures) - 1:
                 ax.set_xlabel("")
         n_out.append(f"{title} {n_tot}")
-    fig.suptitle("Theta vs. running speed: every file, by animal (Dunn et al. 2022 Fig. 3 method)",
+    fig.suptitle(f"Theta vs. running speed: every file, by animal ({spec['method_name']})",
                  fontsize=13, weight='bold')
     fig.tight_layout()
-    _legend_and_text_below(fig, axes.ravel(), _all_files_legend(animals, n_files), ncol=len(animals) + 3,
-                           lines=_all_files_method_lines(n_out), width=170)
+    _legend_and_text_below(fig, axes.ravel(), _all_files_legend(animals, n_files, spec), ncol=len(animals) + 3,
+                           lines=spec["all_files_lines"](n_out), width=170)
     fig.savefig(out_path, dpi=200, bbox_inches='tight', pad_inches=0.2)
     plt.close(fig)
 
@@ -1861,15 +1919,17 @@ def plot_dunn_file_slopes(f, grp, ylabel, title, out_path):
     plt.close(fig)
 
 
-def save_dunn_file_slopes(fits, out_dir):
-    """FileSlopes_<measure>.png/.xlsx for every DUNN_MEASURES measure."""
-    file_cols = ["Session", "Recording", "Animal", "beta1", "beta1_se", "intercept", "r2", "pvalue",
-                 "n_bins", "k_files", "alpha", "significant", "class"]
-    for col, title, _ylabel, unit in DUNN_MEASURES:
+def save_dunn_file_slopes(fits, out_dir, spec=None):
+    """FileSlopes_<measure>.png/.xlsx for every measure (spec)."""
+    spec = _fig_spec(spec)
+    file_cols = ["Session", "Recording", "Animal", "beta1", "beta1_se", "r", "intercept", "r2", "pvalue",
+                 "n_bins", "n_speed_bins_fit", "n_samples_in_range", "k_files", "alpha", "significant", "class"]
+    file_cols = [c for c in file_cols if c in fits.columns]
+    for col, title, _ylabel, unit in spec["measures"]:
         rows = fits[fits["measure"] == col]
         grp, f, per_animal = dunn_slope_tests(rows)
         plot_dunn_file_slopes(f, grp, ylabel=f"β₁ ({unit} per cm/s)",
-                              title=f"{title} vs. speed slope (per file)",
+                              title=_with_short_name(f"{title} vs. speed slope (per file)", spec),
                               out_path=out_dir / f"FileSlopes_{col}.png")
         with pd.ExcelWriter(out_dir / f"FileSlopes_{col}.xlsx") as xw:
             rows[file_cols].rename(columns={"Session": "File"}).to_excel(xw, sheet_name="per_file", index=False)
@@ -1913,19 +1973,21 @@ def _stacked_percent_bars(ax, groups):
     ax.spines[['top', 'right']].set_visible(False)
 
 
-def plot_dunn_percent_classes(fits, out_path):
+def plot_dunn_percent_classes(fits, out_path, spec=None):
     """IndividualCorrel_PercentPositive.png: % of fitted files per slope class,
     one bar per measure (all files), then per animal for each measure."""
+    spec = _fig_spec(spec)
+    measures = spec["measures"]
     animals = ordered_animals(fits["Animal"])
-    n_m = len(DUNN_MEASURES)
+    n_m = len(measures)
     fig = plt.figure(figsize=(3 + 2.2 * len(animals) * n_m, 7.2))
     gs = fig.add_gridspec(2, 1 + n_m, height_ratios=[4, 1.25], width_ratios=[n_m] + [len(animals)] * n_m)
     ax0 = fig.add_subplot(gs[0, 0])
     _stacked_percent_bars(ax0, [(title, fits.loc[fits["measure"] == col, "class"].value_counts())
-                                for col, title, _y, _u in DUNN_MEASURES])
+                                for col, title, _y, _u in measures])
     ax0.set_ylabel("% of fitted files", fontsize=11)
     ax0.set_title("All files", fontsize=12, weight='bold')
-    for k, (col, title, _y, _u) in enumerate(DUNN_MEASURES, start=1):
+    for k, (col, title, _y, _u) in enumerate(measures, start=1):
         ax = fig.add_subplot(gs[0, k], sharey=ax0)
         sub = fits[fits["measure"] == col]
         _stacked_percent_bars(ax, [(a, sub.loc[sub["Animal"] == a, "class"].value_counts()) for a in animals])
@@ -1933,7 +1995,7 @@ def plot_dunn_percent_classes(fits, out_path):
         ax.tick_params(labelleft=False)
 
     lines = []
-    for col, title, _y, _u in DUNN_MEASURES:
+    for col, title, _y, _u in measures:
         c = fits.loc[fits["measure"] == col, "class"].value_counts()
         n_all = int(c.sum())
         n_nf = int(c.get("Not fitted", 0))
@@ -1945,13 +2007,7 @@ def plot_dunn_percent_classes(fits, out_path):
                      f"({pct(c.get('Positive, significant', 0)):.1f}%); "
                      f"significantly negative in {c.get('Negative, significant', 0)}/{n} "
                      f"({pct(c.get('Negative, significant', 0)):.1f}%); {n_nf}/{n_all} files not fitted and excluded")
-    lines += [
-        f"Per-file OLS of {DUNN_SPEED_BIN_WIDTH_CMS:g} cm/s speed-bin medians (Dunn et al. 2022 Fig. 3; bins from "
-        f"{DUNN_MIN_SPEED_CMS:g} cm/s, epochs above the file's {DUNN_SPEED_UPPER_PCTILE:g}th percentile of moving "
-        f"speed dropped; files with < {DUNN_MIN_FIT_BINS} speed bins are not fitted). A file is significant if its "
-        f"slope p < {DUNN_ALPHA:g} / k (k = fitted files of its recording);",
-        "unit = file: every file counted on its own; sign = sign of the file's own slope.",
-    ]
+    lines += spec["percent_lines"]
     axl = fig.add_subplot(gs[1, :])
     axl.axis('off')
     handles = [plt.Rectangle((0, 0), 1, 1, color=color) for _, color in DUNN_SIGN_CLASSES]
@@ -1959,7 +2015,8 @@ def plot_dunn_percent_classes(fits, out_path):
                ncol=len(DUNN_SIGN_CLASSES), frameon=False, fontsize=9)
     axl.text(0.5, 0.55, "\n".join(lines), transform=axl.transAxes, ha='center', va='top',
              fontsize=9, linespacing=1.5)
-    fig.suptitle("Theta vs. running speed: individual-file correlations [unit = file]",
+    fig.suptitle(_with_short_name("Theta vs. running speed: individual-file correlations [unit = file]", spec,
+                                  sep="  —  "),
                  fontsize=13, weight='bold')
     fig.savefig(out_path, dpi=200, bbox_inches='tight', pad_inches=0.2)
     plt.close(fig)
@@ -1986,10 +2043,11 @@ def save_dunn_class_tables(fits, out_path):
                      .reindex(columns=cats, fill_value=0))
     for t in (overall, by_animal):
         _add_fitted_pcts(t, cats)
-    file_cols = ["measure", "Session", "Animal", "Recording", "beta1", "beta1_se", "intercept", "r2",
-                 "pvalue", "k_files", "alpha", "significant", "n_bins", "class", "n_epochs_fit",
-                 "n_epochs_immobile", "n_epochs_above_cut", "speed_cut_cms", "fit_speed_min_cms",
-                 "fit_speed_max_cms"]
+    file_cols = ["measure", "Session", "Animal", "Recording", "beta1", "beta1_se", "r", "intercept", "r2",
+                 "pvalue", "k_files", "alpha", "significant", "n_bins", "n_speed_bins_fit", "class",
+                 "n_epochs_fit", "n_samples_in_range", "n_epochs_immobile", "n_epochs_above_cut",
+                 "speed_cut_cms", "fit_speed_min_cms", "fit_speed_max_cms"]
+    file_cols = [c for c in file_cols if c in fits.columns]
     with pd.ExcelWriter(out_path) as xw:
         fits[file_cols].rename(columns={"Session": "File"}).to_excel(xw, sheet_name="per_file", index=False)
         overall.reset_index().to_excel(xw, sheet_name="counts_all_files", index=False)
@@ -1999,11 +2057,24 @@ def save_dunn_class_tables(fits, out_path):
 
 # ---- files significant for both measures (v11 both_significant_table / plot) ----
 
-def dunn_both_significant_table(fits):
+def both_sig_categories(n_measures):
+    """(name, colour) of the sign combinations of a file significant for every
+    measure: BOTH_SIG_CATEGORIES for 2 measures; for more, 'All positive',
+    'Mixed signs', 'All negative' (same colours)."""
+    if n_measures <= 2:
+        return BOTH_SIG_CATEGORIES
+    return [("All positive", BOTH_SIG_CATEGORIES[0][1]), ("Mixed signs", BOTH_SIG_CATEGORIES[1][1]),
+            ("All negative", BOTH_SIG_CATEGORIES[2][1])]
+
+
+def dunn_both_significant_table(fits, spec=None):
     """One row per file: each measure's slope, p, threshold and class, whether
-    it is significant for every DUNN_MEASURES measure, and its sign
-    combination (BOTH_SIG_CATEGORIES; empty if not significant for both)."""
-    cols = [m[0] for m in DUNN_MEASURES]
+    it is significant for every measure (spec; column BothSignificant), and
+    its sign combination (both_sig_categories; empty if not significant for
+    all)."""
+    spec = _fig_spec(spec)
+    cols = [m[0] for m in spec["measures"]]
+    pos, mixed, neg = [c for c, _ in both_sig_categories(len(cols))]
     vals = ["beta1", "pvalue", "alpha", "class"]
     out = fits.drop_duplicates("Session").set_index("Session")[["Recording", "Animal"]].copy()
     wide = fits.pivot(index="Session", columns="measure", values=vals)
@@ -2014,21 +2085,25 @@ def dunn_both_significant_table(fits):
     both = signs.notna().all(axis=1)
     out["BothSignificant"] = both
     out["Combination"] = ""
-    out.loc[both & (signs > 0).all(axis=1), "Combination"] = "Both positive"
-    out.loc[both & (signs < 0).all(axis=1), "Combination"] = "Both negative"
+    out.loc[both & (signs > 0).all(axis=1), "Combination"] = pos
+    out.loc[both & (signs < 0).all(axis=1), "Combination"] = neg
     opp = both & (out["Combination"] == "")
-    out.loc[opp, "Combination"] = "Opposite signs"
+    out.loc[opp, "Combination"] = mixed
     out["Direction"] = ""
     out.loc[opp, "Direction"] = signs[opp].apply(
         lambda r: ", ".join(f"{c} {'+' if r[c] > 0 else '−'}" for c in cols), axis=1)
     return out.reset_index()
 
 
-def plot_dunn_both_significant(both_tbl, out_path):
-    """Number of files significant for both measures, per sign combination:
-    all files (left) and by animal (right)."""
+def plot_dunn_both_significant(both_tbl, out_path, spec=None):
+    """Number of files significant for every measure (spec), per sign
+    combination: all files (left) and by animal (right)."""
+    spec = _fig_spec(spec)
+    measures = spec["measures"]
+    categories = both_sig_categories(len(measures))
+    word = "both" if len(measures) <= 2 else "all measures"
     sig = both_tbl[both_tbl["BothSignificant"]]
-    cats = [c for c, _ in BOTH_SIG_CATEGORIES]
+    cats = [c for c, _ in categories]
     animals = ordered_animals(both_tbl["Animal"])
     n_all = int(len(both_tbl))
     counts_all = sig["Combination"].value_counts().reindex(cats, fill_value=0)
@@ -2039,17 +2114,17 @@ def plot_dunn_both_significant(both_tbl, out_path):
     fig = plt.figure(figsize=(4 + 1.6 * len(animals), 6.4))
     gs = fig.add_gridspec(2, 2, height_ratios=[4, 1.1], width_ratios=[1.3, len(animals)])
     ax0 = fig.add_subplot(gs[0, 0])
-    for i, (cat, color) in enumerate(BOTH_SIG_CATEGORIES):
+    for i, (cat, color) in enumerate(categories):
         ax0.bar(i, counts_all[cat], width=0.7, color=color, edgecolor='k', linewidth=0.6)
         ax0.text(i, counts_all[cat] + 0.02 * ymax, str(counts_all[cat]), ha='center', va='bottom', fontsize=10)
     ax0.set_xticks(range(len(cats)))
     ax0.set_xticklabels(cats, rotation=30, ha='right', fontsize=9)
     ax0.set_ylabel("Number of files", fontsize=11)
-    ax0.set_title(f"All files\n({len(sig)} of {n_all} significant for both)", fontsize=11, weight='bold')
+    ax0.set_title(f"All files\n({len(sig)} of {n_all} significant for {word})", fontsize=11, weight='bold')
 
     ax1 = fig.add_subplot(gs[0, 1], sharey=ax0)
     w = 0.8 / len(cats)
-    for j, (cat, color) in enumerate(BOTH_SIG_CATEGORIES):
+    for j, (cat, color) in enumerate(categories):
         x = np.arange(len(animals)) + (j - (len(cats) - 1) / 2) * w
         ax1.bar(x, counts_an[cat], width=w, color=color, edgecolor='k', linewidth=0.6)
         for xi, n in zip(x, counts_an[cat]):
@@ -2064,41 +2139,56 @@ def plot_dunn_both_significant(both_tbl, out_path):
         ax.yaxis.get_major_locator().set_params(integer=True)
         ax.spines[['top', 'right']].set_visible(False)
 
-    titles = [title for _c, title, _y, _u in DUNN_MEASURES]
-    opp = sig.loc[sig["Combination"] == "Opposite signs", "Direction"].value_counts()
+    titles = [title for _c, title, _y, _u in measures]
+    opp = sig.loc[sig["Combination"] == categories[1][0], "Direction"].value_counts()
     opp_txt = "; ".join(f"{d}: {n}" for d, n in opp.items()) if len(opp) else "none"
+    joined = (" and ".join(titles) if len(titles) <= 2
+              else ", ".join(titles[:-1]) + " and " + titles[-1])
     lines = [
-        "Kept: files significant for both " + " and ".join(titles) + f" ({len(sig)} of {n_all} analysed files).",
-        f"Significant file = file with OLS slope p < {DUNN_ALPHA:g} / k (Bonferroni over the k fitted files of its "
-        "recording); sign = sign of the file's own slope.",
-        f"Opposite signs split: {opp_txt}.",
+        f"Kept: files significant for {'both' if len(titles) <= 2 else 'all of'} " + joined
+        + f" ({len(sig)} of {n_all} analysed files).",
+        f"Significant file = file with {spec['slope_name']} p < {DUNN_ALPHA:g} / k (Bonferroni over the k fitted "
+        "files of its recording); sign = sign of the file's own slope.",
+        f"{categories[1][0]} split: {opp_txt}.",
     ]
     axl = fig.add_subplot(gs[1, :])
     axl.axis('off')
     handles = [plt.Rectangle((0, 0), 1, 1, facecolor=c, edgecolor='k', linewidth=0.6)
-               for _, c in BOTH_SIG_CATEGORIES]
+               for _, c in categories]
     axl.legend(handles, cats, loc='upper center', ncol=len(cats), frameon=False, fontsize=9)
-    axl.text(0.5, 0.5, "\n".join(lines), transform=axl.transAxes, ha='center', va='top',
-             fontsize=9, linespacing=1.5)
-    fig.suptitle("Theta frequency and power both modulated by speed: direction [unit = file]",
-                 fontsize=12, weight='bold')
+    if len(titles) > 2:          # longer lines; the 2-measure (Dunn) text is left as it was
+        lines = [textwrap.fill(l, 110) for l in lines]
+    axl.text(0.5, 0.5, "\n".join(lines), transform=axl.transAxes,
+             ha='center', va='top', fontsize=9, linespacing=1.5)
+    title = ("Theta frequency and power both modulated by speed: direction [unit = file]" if len(titles) <= 2
+             else "Theta frequency and power: all measures modulated by speed, direction [unit = file]")
+    if spec["short_name"]:        # two-line title: raised above the panel titles
+        fig.suptitle(_with_short_name(title, spec), fontsize=12, weight='bold', y=1.04)
+    else:
+        fig.suptitle(title, fontsize=12, weight='bold')
     fig.savefig(out_path, dpi=200, bbox_inches='tight', pad_inches=0.2)
     plt.close(fig)
 
 
-def save_dunn_both_significant(fits, out_dir):
-    """IndividualCorrel_BothSignificant.png + .xlsx (per-file rows, counts)."""
-    tbl = dunn_both_significant_table(fits)
-    plot_dunn_both_significant(tbl, out_dir / "IndividualCorrel_BothSignificant.png")
-    cats = [c for c, _ in BOTH_SIG_CATEGORIES]
+def save_dunn_both_significant(fits, out_dir, spec=None):
+    """IndividualCorrel_BothSignificant.png + .xlsx (per-file rows, counts);
+    with more than 2 measures (spec): IndividualCorrel_AllMeasuresSignificant."""
+    spec = _fig_spec(spec)
+    n_m = len(spec["measures"])
+    stem = "IndividualCorrel_BothSignificant" if n_m <= 2 else "IndividualCorrel_AllMeasuresSignificant"
+    tbl = dunn_both_significant_table(fits, spec)
+    plot_dunn_both_significant(tbl, out_dir / f"{stem}.png", spec)
+    cats = [c for c, _ in both_sig_categories(n_m)]
     sig = tbl[tbl["BothSignificant"]]
     counts = (sig.groupby("Animal")["Combination"].value_counts().unstack(fill_value=0)
                  .reindex(index=ordered_animals(tbl["Animal"]), columns=cats, fill_value=0))
     counts.loc["All files"] = counts.sum()
     n_files = tbl.groupby("Animal").size()
-    counts["n_both_significant"] = counts[cats].sum(axis=1)
+    counts["n_both_significant" if n_m <= 2 else "n_all_measures_significant"] = counts[cats].sum(axis=1)
     counts["n_files"] = [n_files.get(a, 0) for a in counts.index[:-1]] + [len(tbl)]
-    with pd.ExcelWriter(out_dir / "IndividualCorrel_BothSignificant.xlsx") as xw:
+    if n_m > 2:
+        tbl = tbl.rename(columns={"BothSignificant": "AllMeasuresSignificant"})
+    with pd.ExcelWriter(out_dir / f"{stem}.xlsx") as xw:
         tbl.rename(columns={"Session": "File"}).to_excel(xw, sheet_name="per_file", index=False)
         counts.rename_axis("Animal").reset_index().to_excel(xw, sheet_name="counts", index=False)
     print(counts.to_string())
@@ -2143,13 +2233,15 @@ def _file_count_shade(color, k, k_max):
     return tuple(np.clip(base * (1 - (1 - ALL_SIG_DARKEST_FACTOR) * f), 0, 1))
 
 
-def plot_dunn_all_files_significant(tbl, out_path, xname="running speed"):
+def plot_dunn_all_files_significant(tbl, out_path, xname="running speed", spec=None):
     """% of sessions whose fitted files are all significant: one 100% bar per
-    DUNN_MEASURES measure, split by sign and, within each sign, by the
+    measure (spec), split by sign and, within each sign, by the
     session's number of fitted files (darker = more files); the rest light
     gray. Broken y-axis (0 .. largest all-significant % + 2, '~', up to 100%)."""
     from matplotlib.ticker import MaxNLocator
-    measures = [(col, title) for col, title, _y, _u in DUNN_MEASURES]
+    spec = _fig_spec(spec)
+    measures = [(col, title) for col, title, _y, _u in spec["measures"]]
+    plot_w = ALL_SIG_PLOT_W * max(1.0, len(measures) / 2)   # same bar spacing for more measures
     sig_text = f"file slope p < {DUNN_ALPHA:g} / k, k = fitted files of the session"
     n_ses = tbl["Recording"].nunique()
     k_max = int(max(tbl["n_files_fitted"].max() if len(tbl) else 1, 1))
@@ -2163,21 +2255,21 @@ def plot_dunn_all_files_significant(tbl, out_path, xname="running speed"):
     left, right = 1.0, 0.5
     legend_h, notes_h = 1.0, 1.9          # below the x tick labels
     bottom = 0.35 + notes_h + legend_h + 0.45
-    fig_w, fig_h = left + ALL_SIG_PLOT_W + right, bottom + ALL_SIG_PLOT_H + 0.9
+    fig_w, fig_h = left + plot_w + right, bottom + ALL_SIG_PLOT_H + 0.9
     fig = plt.figure(figsize=(fig_w, fig_h))
     fx, fy = (lambda v: v / fig_w), (lambda v: v / fig_h)
     if broken:
         hi_h = ALL_SIG_HI_FRAC * (ALL_SIG_PLOT_H - ALL_SIG_GAP_IN)
         lo_h = ALL_SIG_PLOT_H - ALL_SIG_GAP_IN - hi_h
-        ax = fig.add_axes([fx(left), fy(bottom), fx(ALL_SIG_PLOT_W), fy(lo_h)])
-        ax_hi = fig.add_axes([fx(left), fy(bottom + lo_h + ALL_SIG_GAP_IN), fx(ALL_SIG_PLOT_W), fy(hi_h)],
+        ax = fig.add_axes([fx(left), fy(bottom), fx(plot_w), fy(lo_h)])
+        ax_hi = fig.add_axes([fx(left), fy(bottom + lo_h + ALL_SIG_GAP_IN), fx(plot_w), fy(hi_h)],
                              sharex=ax)
         axes = (ax_hi, ax)
         y_hi_lo = 100 - hi_h / lo_h * y_top   # same % per inch as the lower panel
         y_span = y_top
     else:
         lo_h = ALL_SIG_PLOT_H
-        ax_hi, ax = None, fig.add_axes([fx(left), fy(bottom), fx(ALL_SIG_PLOT_W), fy(ALL_SIG_PLOT_H)])
+        ax_hi, ax = None, fig.add_axes([fx(left), fy(bottom), fx(plot_w), fy(ALL_SIG_PLOT_H)])
         axes = (ax,)
         y_span = 100.0
     inside_min = 0.07 * y_span            # thinner segments are labelled beside the bar
@@ -2257,11 +2349,12 @@ def plot_dunn_all_files_significant(tbl, out_path, xname="running speed"):
         title_ax = ax
     for a in axes:
         a.tick_params(labelsize=9)
-    title_ax.set_title(f"Sessions with all theta files\nsignificantly correlated with {xname}",
+    title_ax.set_title(_with_short_name(f"Sessions with all theta files\nsignificantly correlated with {xname}",
+                                        spec),
                        fontsize=12, weight='bold', pad=10)
 
     # ---- legend + notes below the plot, centred on the plot area ----
-    x_mid = fx(left + ALL_SIG_PLOT_W / 2)
+    x_mid = fx(left + plot_w / 2)
     y_leg = fy(bottom - 0.45)
     handles, labels = [], []
     for k in levels:                      # one column per file count, one row per sign
@@ -2281,17 +2374,18 @@ def plot_dunn_all_files_significant(tbl, out_path, xname="running speed"):
         "Numbers in the bars = sessions."
         + (f" y-axis broken (~) between {y_top:.1f}% and 100%." if broken else ""),
     ]
-    fig.text(x_mid, y_leg - fy(legend_h + 0.05), "\n".join(textwrap.fill(l, 75) for l in lines),
+    wrap = int(round(75 * plot_w / ALL_SIG_PLOT_W))
+    fig.text(x_mid, y_leg - fy(legend_h + 0.05), "\n".join(textwrap.fill(l, wrap) for l in lines),
              ha='center', va='top', fontsize=7, linespacing=1.4)
     fig.savefig(out_path, dpi=200, bbox_inches='tight', pad_inches=0.2)
     plt.close(fig)
 
 
-def save_dunn_all_files_significant(fits, out_dir):
+def save_dunn_all_files_significant(fits, out_dir, spec=None):
     """IndividualCorrel_AllFilesSignificant.png + .xlsx (per-session rows,
     counts overall / by animal / by number of fitted files)."""
     tbl = dunn_all_files_significant_table(fits)
-    plot_dunn_all_files_significant(tbl, out_dir / "IndividualCorrel_AllFilesSignificant.png")
+    plot_dunn_all_files_significant(tbl, out_dir / "IndividualCorrel_AllFilesSignificant.png", spec=spec)
     cats = [c for c, _ in ALL_SIG_CATEGORIES] + ["Not all significant"]
     with pd.ExcelWriter(out_dir / "IndividualCorrel_AllFilesSignificant.xlsx") as xw:
         tbl.rename(columns={"Recording": "Session (recording folder)"}).to_excel(
@@ -2307,21 +2401,330 @@ def save_dunn_all_files_significant(fits, out_dir):
     return tbl
 
 
-def run_dunn_summary_figures(d, fits, out_dir=None):
+def run_dunn_summary_figures(d, fits, out_dir=None, spec=None, epochs=None, prefix="DunnFig3"):
     """Every figure / table of this section (see its header) -> `out_dir`
     (default SUMMARY_DIR). `d`: per-time-bin rows with PowerAbsdB
-    (add_absolute_power_db); `fits`: dunn_per_file fits of `d`."""
+    (add_absolute_power_db); `fits`: dunn_per_file fits of `d`.
+    Other methods (the place-cell one): `spec` (see dunn_figure_spec), `epochs`
+    = (points in the fits, points not in the fits) to draw instead of
+    dunn_split_epochs(d), `prefix` of the all-files figure names; `fits` with
+    the columns beta1, intercept, pvalue, significant, class,
+    fit_speed_min_cms, fit_speed_max_cms, Session, Recording, Animal, measure."""
     out_dir = Path(out_dir) if out_dir is not None else SUMMARY_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
-    fit_ep, imm_ep = dunn_split_epochs(d)
-    plot_dunn_all_files(fit_ep, imm_ep, fits, out_dir / "DunnFig3_AllFiles.png")
-    plot_dunn_all_files_by_animal(fit_ep, imm_ep, fits, out_dir / "DunnFig3_AllFiles_ByAnimal.png")
-    save_dunn_file_slopes(fits, out_dir)
-    plot_dunn_percent_classes(fits, out_dir / "IndividualCorrel_PercentPositive.png")
-    save_dunn_both_significant(fits, out_dir)
-    save_dunn_all_files_significant(fits, out_dir)
+    fit_ep, imm_ep = epochs if epochs is not None else dunn_split_epochs(d)
+    plot_dunn_all_files(fit_ep, imm_ep, fits, out_dir / f"{prefix}_AllFiles.png", spec)
+    plot_dunn_all_files_by_animal(fit_ep, imm_ep, fits, out_dir / f"{prefix}_AllFiles_ByAnimal.png", spec)
+    save_dunn_file_slopes(fits, out_dir, spec)
+    plot_dunn_percent_classes(fits, out_dir / "IndividualCorrel_PercentPositive.png", spec)
+    save_dunn_both_significant(fits, out_dir, spec)
+    save_dunn_all_files_significant(fits, out_dir, spec)
     save_dunn_class_tables(fits, out_dir / "IndividualCorrel_per_file.xlsx")
     print(f"Saved the summary figures over all files -> {out_dir}")
+
+
+# %% ==================== Speed vs. theta: place-cell speed-modulation method ==========
+# (14 Dec 2026) The speed-modulation strategy of PlaceCell_Main_v22.py
+# (_compute_speed_modulation), run per .ncs file on the same per-time-bin rows,
+# with its two strategies kept apart:
+#   * PC_bin  -- binned: median theta value per PC_SPEED_BIN_CMS speed bin vs. the
+#                bin centre, count-weighted least squares (PlaceCell_Main_v22
+#                _weighted_linregress): r = weighted Pearson r, p = two-sided
+#                t-test on the weighted slope (the same test as the weighted r);
+#   * PC_cont -- continuous: Pearson r of the smoothed speed and smoothed theta
+#                value of every 0.25 s time bin (the place-cell "time-domain"
+#                speed score); slope / intercept of the OLS line through the
+#                same points (same p as the Pearson test).
+# Steps per file and measure, as in _compute_speed_modulation, except where noted:
+#   1. Speed and the theta measure are Gaussian-smoothed, sigma PC_SPEED_SMOOTH_S
+#      (0.3 s = 1.2 time bins), with the place-cell NaN-safe smoothing (_smooth_1d).
+#      DIFFERENCE: the rows are ACG theta epochs only, so the 0.25 s series has
+#      gaps; smoothing is done within each unbroken run of consecutive time bins,
+#      never across a gap. Every measure is smoothed as its own column (power in
+#      dB as dB values).
+#   2. Samples with PC_SPEED_MIN_CMS < smoothed speed < PC_SPEED_MAX_CMS (1-90
+#      cm/s, immobile bins included) and a finite smoothed theta value are kept;
+#      < 3 samples or zero variance: not fitted.
+#   3. PC_cont: pearsonr on those samples.
+#   4. PC_bin: PC_SPEED_BIN_CMS (4 cm/s) bins from PC_SPEED_MIN_CMS ([1, 5),
+#      [5, 9), ...), median per bin, bins with < PC_SPEED_MIN_BIN_FRAC (0.2 %) of
+#      the samples dropped, >= 3 bins needed; weighted fit vs. bin centres,
+#      weights = samples per bin.
+# DIFFERENCES from the place-cell code (user's choices, 14 Dec 2026):
+#   * no circular-shift shuffle (and so no parametric p < 0.05 gate before it);
+#     significance from the parametric test of each strategy;
+#   * a file is significant if p < PC_ALPHA / k, k = the files of its recording
+#     fitted for that measure and strategy (Bonferroni, as the Dunn analysis).
+# Measures (PC_MEASURES): Frequency, PowerAbsdB (dB re 1 uV^2), Power (uV^2).
+# Output -> OUTPUT_DIR / PC_bin / PC_bin_fits.xlsx and OUTPUT_DIR / PC_cont /
+# PC_cont_fits.xlsx: one sheet per measure, one row per file; and in each folder
+# the Dunn-style summary figures of that strategy (run_pc_summary_figures, the
+# figure code of section "Summary figures over all files" with pc_figure_spec;
+# user's choices, 14 Dec 2026): all three measures; points = the smoothed
+# samples (coloured: in the fit, 1-90 cm/s; gray: outside); each file's line
+# drawn over its fitted (smoothed) speed range, min to max:
+#   PC_<bin|cont>_AllFiles.png, PC_<bin|cont>_AllFiles_ByAnimal.png,
+#   FileSlopes_<measure>.png/.xlsx (t-test / Wilcoxon / LMM on the slopes),
+#   IndividualCorrel_PercentPositive.png,
+#   IndividualCorrel_AllMeasuresSignificant.png/.xlsx (files significant for
+#   all three measures, by sign combination),
+#   IndividualCorrel_AllFilesSignificant.png/.xlsx, IndividualCorrel_per_file.xlsx.
+
+# PlaceCell_Main_v22.py (its pipeline is behind __main__) for _smooth_1d,
+# _weighted_linregress and the speed-modulation settings, so the method is
+# exactly the place-cell one
+PC_CODE_DIR = r'C:\Runita\NMR\Mole-Rat_PlaceCell\Codes\PlaceCell\Codes\FinalCodes'
+PC_MODULE_NAME = 'PlaceCell_Main_v22'
+if PC_CODE_DIR not in sys.path:
+    sys.path.insert(0, PC_CODE_DIR)
+pc = importlib.import_module(PC_MODULE_NAME)
+
+PC_BIN_DIR = OUTPUT_DIR / 'PC_bin'
+PC_CONT_DIR = OUTPUT_DIR / 'PC_cont'
+PC_SPEED_MIN_CMS = pc.SPEED_MIN_CMS            # 1 cm/s
+PC_SPEED_MAX_CMS = pc.SPEED_MAX_CMS            # 90 cm/s
+PC_SPEED_BIN_CMS = pc.SPEED_BIN_CMS            # 4 cm/s
+PC_SPEED_SMOOTH_S = pc.SPEED_SMOOTH_S          # 0.3 s Gaussian sigma
+PC_SPEED_MIN_BIN_FRAC = pc.SPEED_MIN_BIN_FRAC  # 0.2 % of the samples
+PC_MIN_FIT_POINTS = 3                          # as the place-cell code (samples and bins)
+PC_SMOOTH_SIGMA_BINS = PC_SPEED_SMOOTH_S / BINSIZE   # sigma in time bins (1.2)
+# consecutive time bins further apart than this lie on two sides of a gap (the
+# bins are on a BINSIZE grid, so neighbours are exactly BINSIZE apart)
+PC_GAP_TOL_S = 1.5 * BINSIZE
+PC_ALPHA = 0.05                                # Bonferroni-split over the k fitted files of a recording
+# (column, unit)
+PC_MEASURES = [
+    ("Frequency", "Hz"),
+    ("PowerAbsdB", "dB re 1 uV^2"),
+    ("Power", "uV^2"),
+]
+_PC_NAN_FIT = {"r": np.nan, "r2": np.nan, "p": np.nan, "slope": np.nan, "intercept": np.nan}
+_PC_COLUMNS = ["Animal", "Recording", "Session", "measure", "unit", "r", "r2", "p", "slope",
+               "intercept", "k_files", "alpha", "significant", "class", "n_samples_in_range",
+               "n_speed_bins_fit", "fit_speed_min_cms", "fit_speed_max_cms", "n_time_bins_file", "n_runs"]
+# (column, title, y label, unit) of the summary figures (all PC_MEASURES)
+PC_FIG_MEASURES = [
+    ("Frequency", "Theta frequency", "Frequency (Hz)", "Hz"),
+    ("PowerAbsdB", "Theta power (dB)", "Power (dB re 1 µV²)", "dB"),
+    ("Power", "Theta power (µV²)", "Power (µV²)", "µV²"),
+]
+
+
+def pc_run_index(t):
+    """Unbroken-run label of every time bin of one file (`t` sorted, s): a new
+    run starts after every gap > PC_GAP_TOL_S."""
+    return np.concatenate(([0], np.cumsum(np.diff(t) > PC_GAP_TOL_S)))
+
+
+def pc_smooth_within_runs(x, runs, sigma=PC_SMOOTH_SIGMA_BINS):
+    """Place-cell NaN-safe Gaussian smoothing (pc._smooth_1d) of `x`, done
+    separately on every unbroken run, so no value is smoothed across a gap."""
+    x = np.asarray(x, dtype=float)
+    out = np.full_like(x, np.nan)
+    for idx in np.split(np.arange(len(x)), np.flatnonzero(np.diff(runs)) + 1):
+        seg = x[idx]
+        out[idx] = pc._smooth_1d(seg, np.isfinite(seg), sigma)
+    return out
+
+
+def pc_fit_continuous(speed_valid, y_valid):
+    """PC_cont: Pearson r of the smoothed speed and theta samples (place-cell
+    time-domain speed score); slope / intercept of the OLS line (same p)."""
+    r, p = pearsonr(speed_valid, y_valid)
+    lr = linregress(speed_valid, y_valid)
+    return {"r": float(r), "r2": float(r) ** 2, "p": float(p),
+            "slope": float(lr.slope), "intercept": float(lr.intercept)}
+
+
+def pc_fit_binned(speed_valid, y_valid):
+    """PC_bin: the place-cell binned fit -- median per PC_SPEED_BIN_CMS speed bin,
+    sparse bins dropped, count-weighted fit vs. the bin centres
+    (pc._weighted_linregress). Returns (fit dict, number of speed bins fitted)."""
+    speed_bins = np.arange(PC_SPEED_MIN_CMS, PC_SPEED_MAX_CMS + PC_SPEED_BIN_CMS, PC_SPEED_BIN_CMS)
+    n_bins = len(speed_bins) - 1
+    bin_idx = np.clip(np.digitize(speed_valid, speed_bins) - 1, 0, n_bins - 1)
+    bin_centres = 0.5 * (speed_bins[:-1] + speed_bins[1:])
+    binned = np.full(n_bins, np.nan)
+    n_per_bin = np.zeros(n_bins, dtype=int)
+    for b in range(n_bins):
+        sel = bin_idx == b
+        n_per_bin[b] = int(sel.sum())
+        if n_per_bin[b] > 0:
+            binned[b] = float(np.median(y_valid[sel]))
+    total = n_per_bin.sum()
+    if total == 0:
+        return dict(_PC_NAN_FIT), 0
+    binned[(n_per_bin / total) < PC_SPEED_MIN_BIN_FRAC] = np.nan
+    fit_sel = np.isfinite(binned)
+    if fit_sel.sum() < PC_MIN_FIT_POINTS:
+        return dict(_PC_NAN_FIT), int(fit_sel.sum())
+    reg = pc._weighted_linregress(bin_centres[fit_sel], binned[fit_sel],
+                                  n_per_bin[fit_sel].astype(np.float64))
+    return ({"r": reg.rvalue, "r2": reg.rvalue ** 2, "p": reg.pvalue,
+             "slope": reg.slope, "intercept": reg.intercept}, int(fit_sel.sum()))
+
+
+def pc_fit_file(g, col, runs=None, speed_s=None):
+    """Both strategies for one file `g` (its time-bin rows, sorted by Time) and
+    measure `col`; `runs` / `speed_s` (pc_run_index, smoothed speed) are
+    computed here if not given. Returns (PC_bin row, PC_cont row, smoothed
+    `col`). Both rows hold the fitted samples' smoothed speed range
+    (fit_speed_min_cms / fit_speed_max_cms), over which the figures draw the
+    file's line."""
+    if runs is None:
+        runs = pc_run_index(g["Time"].to_numpy(dtype=float))
+    if speed_s is None:
+        speed_s = pc_smooth_within_runs(g["Speed"].to_numpy(dtype=float), runs)
+    y_s = pc_smooth_within_runs(g[col].to_numpy(dtype=float), runs)
+    in_range = (speed_s > PC_SPEED_MIN_CMS) & (speed_s < PC_SPEED_MAX_CMS) & np.isfinite(y_s)
+    n = int(in_range.sum())
+    base = {"n_time_bins_file": len(g), "n_runs": int(runs[-1] + 1) if len(runs) else 0,
+            "n_samples_in_range": n, "fit_speed_min_cms": np.nan, "fit_speed_max_cms": np.nan}
+    bin_row = {**base, **_PC_NAN_FIT, "n_speed_bins_fit": 0}
+    cont_row = {**base, **_PC_NAN_FIT}
+    if n < PC_MIN_FIT_POINTS:
+        return bin_row, cont_row, y_s
+    sv, yv = speed_s[in_range], y_s[in_range]
+    if np.std(sv) == 0 or np.std(yv) == 0:
+        return bin_row, cont_row, y_s
+    rng_ = {"fit_speed_min_cms": float(sv.min()), "fit_speed_max_cms": float(sv.max())}
+    cont_row.update(pc_fit_continuous(sv, yv), **rng_)
+    fit, n_fit_bins = pc_fit_binned(sv, yv)
+    bin_row.update(fit, **rng_)
+    bin_row["n_speed_bins_fit"] = n_fit_bins
+    return bin_row, cont_row, y_s
+
+
+def pc_add_significance(fits):
+    """k (fitted files of the recording, per measure), alpha = PC_ALPHA / k,
+    significant = p < alpha, and the sign class (dunn_class, by slope sign)."""
+    fitted = fits["p"].notna()
+    fits["k_files"] = fitted.groupby([fits["Recording"], fits["measure"]]).transform("sum").astype(int)
+    fits["alpha"] = np.where(fits["k_files"] > 0, PC_ALPHA / fits["k_files"].clip(lower=1), np.nan)
+    fits["significant"] = fitted & (fits["p"] < fits["alpha"])
+    fits["class"] = [dunn_class(s, sig) for s, sig in zip(fits["slope"], fits["significant"])]
+    return fits
+
+
+def pc_per_file(df):
+    """(PC_bin fits, PC_cont fits, smoothed samples): fits = one row per file
+    and PC_MEASURES measure; samples = every time bin with its smoothed Speed
+    and smoothed PC_MEASURES values (plus Session, Recording, Animal, Time), the
+    points the fits use. `df`: per-time-bin rows (Session, Recording, Animal,
+    Time, Speed, Frequency, Power); PowerAbsdB is added here if missing."""
+    if "PowerAbsdB" not in df.columns:
+        df = add_absolute_power_db(df)
+    bin_rows, cont_rows, samples = [], [], []
+    for ses, g in df.groupby("Session", sort=True):
+        g = g.sort_values("Time")
+        meta = {"Animal": g["Animal"].iloc[0], "Recording": g["Recording"].iloc[0], "Session": ses}
+        runs = pc_run_index(g["Time"].to_numpy(dtype=float))
+        speed_s = pc_smooth_within_runs(g["Speed"].to_numpy(dtype=float), runs)
+        smp = {"Time": g["Time"].to_numpy(dtype=float), "Speed": speed_s}
+        for col, unit in PC_MEASURES:
+            b, c, y_s = pc_fit_file(g, col, runs, speed_s)
+            bin_rows.append({**meta, "measure": col, "unit": unit, **b})
+            cont_rows.append({**meta, "measure": col, "unit": unit, **c})
+            smp[col] = y_s
+        samples.append(pd.DataFrame(smp).assign(**meta))
+    return (pc_add_significance(pd.DataFrame(bin_rows)), pc_add_significance(pd.DataFrame(cont_rows)),
+            pd.concat(samples, ignore_index=True))
+
+
+def save_pc_fits(fits, out_path):
+    """One sheet per PC_MEASURES measure, one row per file."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with pd.ExcelWriter(out_path) as xw:
+        for col, _unit in PC_MEASURES:
+            f = fits[fits["measure"] == col]
+            f[[c for c in _PC_COLUMNS if c in f.columns]].to_excel(xw, sheet_name=col, index=False)
+    print(f'Saved {out_path}')
+
+
+def pc_figure_spec(strategy):
+    """dunn_figure_spec for the summary figures of 'bin' (PC_bin) or 'cont'
+    (PC_cont) results."""
+    smooth = (f"Gaussian-smoothed (sigma {PC_SPEED_SMOOTH_S:g} s, within unbroken runs of 0.25 s ACG theta "
+              f"time bins)")
+    rng_txt = f"{PC_SPEED_MIN_CMS:g} < smoothed speed < {PC_SPEED_MAX_CMS:g} cm/s"
+    sig_txt = f"Black outline: file p < {PC_ALPHA:g} / k, k = fitted files of its recording."
+    if strategy == "bin":
+        fit_txt = (f"count-weighted least squares through the medians of its {PC_SPEED_BIN_CMS:g} cm/s speed bins "
+                   f"(from {PC_SPEED_MIN_CMS:g} cm/s; bins with < {100 * PC_SPEED_MIN_BIN_FRAC:g}% of the samples "
+                   f"dropped; ≥ {PC_MIN_FIT_POINTS} bins) vs. the bin centres; p = weighted Pearson r test "
+                   f"(PlaceCell_Main_v22 binned speed score, no shuffle)")
+        names = dict(line_name="file weighted fit line", method_name="place-cell binned method, PC_bin",
+                     short_name="Place-cell binned method (PC_bin)", slope_name="weighted-fit slope")
+    else:
+        fit_txt = ("OLS line through its smoothed samples; p = Pearson r test of the samples (PlaceCell_Main_v22 "
+                   "time-domain speed score, no shuffle)")
+        names = dict(line_name="file OLS line", method_name="place-cell continuous method, PC_cont",
+                     short_name="Place-cell continuous method (PC_cont)", slope_name="Pearson-test")
+
+    def all_files_lines(n_out):
+        return [
+            f"Points: {smooth}, speed and theta smoothed alike. Coloured: in the fits ({rng_txt}), light colour of "
+            f"the file's animal; gray: outside {PC_SPEED_MIN_CMS:g}–{PC_SPEED_MAX_CMS:g} cm/s, not in the fits.",
+            f"Lines: one per file, {fit_txt}; drawn over the file's fitted speed range. {sig_txt}",
+            "Points outside the y-axis: " + ", ".join(n_out) + ".",
+        ]
+    return {
+        "measures": PC_FIG_MEASURES,
+        "speed_lines": [PC_SPEED_MIN_CMS, PC_SPEED_MAX_CMS],
+        "gray_label": f"outside {PC_SPEED_MIN_CMS:g}–{PC_SPEED_MAX_CMS:g} cm/s (not in the fits)",
+        "all_files_lines": all_files_lines,
+        "percent_lines": [
+            f"Per file: {fit_txt}; samples {smooth}, {rng_txt}; < {PC_MIN_FIT_POINTS} samples: not fitted.",
+            f"A file is significant if p < {PC_ALPHA:g} / k (k = fitted files of its recording); "
+            "unit = file: every file counted on its own; sign = sign of the file's own slope.",
+        ],
+        **names,
+    }
+
+
+def pc_figure_fits(fits):
+    """PC fits with the column names of the summary figures (beta1, pvalue)."""
+    return fits.rename(columns={"slope": "beta1", "p": "pvalue"})
+
+
+def pc_split_samples(samples):
+    """(samples in the fits: PC_SPEED_MIN_CMS < smoothed speed < PC_SPEED_MAX_CMS,
+    the other samples with a finite smoothed speed)."""
+    sp = samples["Speed"]
+    inside = (sp > PC_SPEED_MIN_CMS) & (sp < PC_SPEED_MAX_CMS)
+    return samples[inside], samples[~inside & sp.notna()]
+
+
+def run_pc_summary_figures(samples, fits, out_dir, strategy):
+    """Dunn-style summary figures (run_dunn_summary_figures) of one strategy's
+    fits ('bin' or 'cont') -> `out_dir`: PC_<strategy>_AllFiles*.png,
+    FileSlopes_<measure>, IndividualCorrel_PercentPositive,
+    IndividualCorrel_AllMeasuresSignificant, IndividualCorrel_AllFilesSignificant,
+    IndividualCorrel_per_file.xlsx. Points = the smoothed samples."""
+    run_dunn_summary_figures(None, pc_figure_fits(fits), out_dir, spec=pc_figure_spec(strategy),
+                             epochs=pc_split_samples(samples), prefix=f"PC_{strategy}")
+
+
+def run_pc_speed_theta(df, bin_dir=None, cont_dir=None, figures=True):
+    """Place-cell speed-modulation method on the per-time-bin rows `df`:
+    PC_bin fits (+ summary figures) -> `bin_dir` (default PC_BIN_DIR), PC_cont
+    fits (+ summary figures) -> `cont_dir` (default PC_CONT_DIR).
+    Returns (PC_bin fits, PC_cont fits, smoothed samples)."""
+    bin_dir = Path(bin_dir) if bin_dir is not None else PC_BIN_DIR
+    cont_dir = Path(cont_dir) if cont_dir is not None else PC_CONT_DIR
+    fits_bin, fits_cont, samples = pc_per_file(df)
+    save_pc_fits(fits_bin, bin_dir / 'PC_bin_fits.xlsx')
+    save_pc_fits(fits_cont, cont_dir / 'PC_cont_fits.xlsx')
+    for name, fits in (("PC_bin ", fits_bin), ("PC_cont", fits_cont)):
+        for col, _unit in PC_MEASURES:
+            f = fits[fits["measure"] == col]
+            counts = f["class"].value_counts()
+            txt = ', '.join(f'{c}: {counts.get(c, 0)}' for c, _ in DUNN_SIGN_CLASSES)
+            print(f'  {name} {col}: {int(f["p"].notna().sum())}/{len(f)} files fitted; {txt}')
+    if figures:
+        run_pc_summary_figures(samples, fits_bin, bin_dir, "bin")
+        run_pc_summary_figures(samples, fits_cont, cont_dir, "cont")
+    return fits_bin, fits_cont, samples
 
 
 # %% ==================== Run metadata ===============================================
@@ -2453,6 +2856,29 @@ def save_run_metadata(meta_dir=None):
         'DUNN_SIG_OUTLINE_W':       f'{DUNN_SIG_OUTLINE_W} pt (black outline of significant files\' lines)',
         'DUNN_ALL_YLIM_PCTILE':     DUNN_ALL_YLIM_PCTILE,
         'DUNN_ALL_XLIM_PCTILE':     DUNN_ALL_XLIM_PCTILE,
+        # ---- place-cell speed-modulation method (PC_bin / PC_cont, 14 Dec 2026) ----
+        'pc_module_file':           Path(pc.__file__).resolve(),
+        'PC_BIN_DIR':               PC_BIN_DIR,
+        'PC_CONT_DIR':              PC_CONT_DIR,
+        'PC_SPEED_MIN_CMS':         PC_SPEED_MIN_CMS,
+        'PC_SPEED_MAX_CMS':         PC_SPEED_MAX_CMS,
+        'PC_SPEED_BIN_CMS':         f'{PC_SPEED_BIN_CMS} (bins from PC_SPEED_MIN_CMS; x = bin centre)',
+        'PC_SPEED_SMOOTH_S':        f'{PC_SPEED_SMOOTH_S} (Gaussian sigma, = {PC_SMOOTH_SIGMA_BINS:g} time bins)',
+        'PC_SPEED_MIN_BIN_FRAC':    PC_SPEED_MIN_BIN_FRAC,
+        'PC_MIN_FIT_POINTS':        PC_MIN_FIT_POINTS,
+        'PC_GAP_TOL_S':             PC_GAP_TOL_S,
+        'pc_smoothing':             'pc._smooth_1d within each unbroken run of time bins, never across a gap; '
+                                    'every measure smoothed as its own column (PowerAbsdB as dB values)',
+        'pc_bin_test':              'median per speed bin vs bin centre, pc._weighted_linregress '
+                                    '(weights = samples per bin): weighted Pearson r, slope t-test p',
+        'pc_cont_test':             'pearsonr of the smoothed samples; slope/intercept from linregress',
+        'pc_shuffle':               'none (no circular-shift shuffle, no parametric gate)',
+        'PC_ALPHA':                 f'{PC_ALPHA} (file significant if p < PC_ALPHA / k, k = fitted files of its '
+                                    'recording, per measure and strategy)',
+        'PC_MEASURES':              [m[0] for m in PC_MEASURES],
+        'pc_summary_figures':       'per strategy folder: Dunn-style summary figures, all PC_MEASURES; points = '
+                                    'smoothed samples (gray outside PC_SPEED_MIN/MAX_CMS); file line over its '
+                                    'fitted smoothed-speed min-max',
         # ---- plots ----
         'ANIMAL_COLORS':            ANIMAL_COLORS,
         'figure_dpi':               200,
@@ -2489,5 +2915,6 @@ if __name__ == "__main__":
 
     if df["Session"].nunique() > 0:
         run_dunn_speed_theta(df)                        # Dunn et al. 2022 Fig. 3 method, per file
+        run_pc_speed_theta(df)                          # place-cell method: PC_bin / PC_cont, per file
     else:
         print('No sessions processed successfully -- skipping speed vs. theta statistics.')
