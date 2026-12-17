@@ -8,7 +8,10 @@ pipeline is behind __main__). v14 = v13 with
   * 4 cm/s Dunn speed bins, no upper (90th-percentile) speed cut, and moving
     bins with < 0.2 % of the file's moving epochs dropped (the PC_bin rule);
   * per-file figures with three sections: the Dunn fit, the PC_bin fit and the
-    file's ACG theta epochs (frequency vs. peak range, speed in discrete bands).
+    file's ACG theta epochs (frequency vs. peak range, speed in discrete bands);
+  * (17 Dec 2026) speed and theta of the time bins smoothed (0.3 s Gaussian,
+    within unbroken runs) for every analysis, and PC_bin / PC_cont on the
+    regression's speed rules (>= 4 cm/s, no upper cut, its bins).
 
 Input : Mobility_v9_DunnFig3/ThetaVsSpeed_Mobility_out.parquet (v12 time bins)
         Mobility_v9_DunnFig3/ACG_epochs.parquet                (v12 ACG epochs)
@@ -58,6 +61,9 @@ if __name__ == '__main__':
     df = pd.read_parquet(SRC_PARQUET)
     acg_epochs = pd.read_parquet(SRC_ACG_PARQUET)
     print(f'Read {len(df)} time-bin rows of {df["Session"].nunique()} files <- {SRC_PARQUET}')
+    # v12 time bins are unsmoothed: smooth speed and theta once here (v14, 17 Dec
+    # 2026: every analysis uses the smoothed values; Mobile/PowerdB recomputed)
+    df = tvs.smooth_time_bins(df)
     print(f'Read {len(acg_epochs)} ACG epoch rows <- {SRC_ACG_PARQUET}')
     print(f'Output -> {OUT_DIR}')
 
