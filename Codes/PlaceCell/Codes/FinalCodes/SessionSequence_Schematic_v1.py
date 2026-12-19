@@ -15,17 +15,28 @@ The sequence is read from the folder names only (no data files are opened):
 A position whose folder is missing is left empty in its row, so the later sessions
 keep their true position.
 
+Zero magnetic field (Linear track only, ZERO_FIELD_ARENAS): in many Linear-track
+sessions the field was switched to zero in the second half, marked by an event named
+'zero' (any case, nothing else in the string) in the session folder's Events.nev.
+If any session of a day has that event, every session of that day gets its second
+half drawn in the Open-field Zero grey, and the key gets a 'Zero field (2nd half)'
+entry. The grey half marks the condition, not the event time.
+
 Colours, session types, their parsing and the figure style are imported from
 ArenaSessionType_StatsComparison_v21 (the import takes about 15 s).
 
 Outputs, in OUTPUT_DIR:
     SessionSequence_<arena>.png / .pdf
-    SessionSequence_Sessions.csv     the sessions drawn (with day numbers, for checking)
+    SessionSequence_Sessions.csv     the sessions drawn (with day numbers, for checking;
+                                     zero_event = this session's Events.nev has 'zero',
+                                     zero_day = some session of its day has it)
 """
+import glob
 import os
 import re
 import sys
 
+import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
@@ -57,6 +68,19 @@ MARGIN_L, MARGIN_R = 0.15, 0.15
 MARGIN_TOP   = 0.50    # title
 AXIS_H       = 0.62    # x ticks and x label
 KEY_H        = 0.40    # key
+
+# Zero-field days, read from Events.nev
+ZERO_FIELD_ARENAS = ('Linear',)
+ZERO_EVENT_RE     = re.compile(r'\s*zero\s*', re.I)   # whole string; not e.g. 'Restart zero'
+ZERO_COLOR        = v.SESSION_COLORS['Zero']['face']    # the Open-field Zero grey
+ZERO_LABEL        = 'Zero field (2nd half)'
+
+# Neuralynx .nev: 16 kB text header, then 184-byte event records
+NEV_HEADER_BYTES = 16 * 1024
+NEV_RECORD = np.dtype([('stx', '<i2'), ('pkt_id', '<i2'), ('pkt_data_size', '<i2'),
+                       ('timestamp', '<u8'), ('event_id', '<i2'), ('ttl', '<i2'),
+                       ('crc', '<i2'), ('dummy1', '<i2'), ('dummy2', '<i2'),
+                       ('extra', '<i4', 8), ('event_string', 'S128')])
 
 
 # ── Sessions from the folder names ──────────────────────────────────────────
@@ -117,6 +141,51 @@ def collect_sessions(root: str) -> pd.DataFrame:
     return df
 
 
+# ── Zero-field days from Events.nev ─────────────────────────────────────────
+def read_nev_events(path: str) -> list:
+    """Event strings of a Neuralynx .nev file, in recording order."""
+    with open(path, 'rb') as fh:
+        fh.seek(NEV_HEADER_BYTES)
+        buf = fh.read()
+    n = len(buf) // NEV_RECORD.itemsize
+    rec = np.frombuffer(buf[:n * NEV_RECORD.itemsize], dtype=NEV_RECORD)
+    return [s.split(b'\x00')[0].decode('latin-1') for s in rec['event_string']]
+
+
+def add_zero_field(df: pd.DataFrame, root: str) -> pd.DataFrame:
+    """Add zero_event (the session's Events.nev has a 'zero' event) and zero_day
+    (some session of the same animal/arena/day has one). Only ZERO_FIELD_ARENAS
+    are read; other arenas get False. A session without a .nev file is reported
+    and counts as no event."""
+    df = df.copy()
+    df['zero_event'] = False
+    for i, r in df[df['arena'].isin(ZERO_FIELD_ARENAS)].iterrows():
+        nevs = sorted(glob.glob(os.path.join(root, r['folder'], '*.nev')))
+        if not nevs:
+            print(f'  [no .nev] {r["folder"]}: counted as no zero event')
+            continue
+        events = [e for f in nevs for e in read_nev_events(f)]
+        df.at[i, 'zero_event'] = any(ZERO_EVENT_RE.fullmatch(e) for e in events)
+        other = [e for e in events if 'zero' in e.lower() and not ZERO_EVENT_RE.fullmatch(e)]
+        if other:
+            print(f'  [not counted] {r["folder"]}: ' + ', '.join(map(repr, other)))
+    df['zero_day'] = df.groupby(['arena', 'animal', 'day'], observed=True)['zero_event'] \
+                       .transform('any').astype(bool)
+    return df
+
+
+def report_zero_days(df: pd.DataFrame):
+    """Print, per arena read and animal, which days are zero-field days."""
+    sub = df[df['arena'].isin(ZERO_FIELD_ARENAS)]
+    days = sub.groupby(['arena', 'animal', 'day'], observed=True) \
+              .agg(zero_day=('zero_day', 'first'), n_zero=('zero_event', 'sum'),
+                   n=('zero_event', 'size')).reset_index()
+    for (arena, animal), g in days.groupby(['arena', 'animal'], observed=True):
+        txt = ', '.join(f'Day{d:g}' + (f' ({z}/{n} files)' if zd else ' (none)')
+                        for d, zd, z, n in g[['day', 'zero_day', 'n_zero', 'n']].itertuples(index=False))
+        print(f'  [zero field] {arena} {animal}: {txt}')
+
+
 # ── Plot ────────────────────────────────────────────────────────────────────
 def plot_arena(df: pd.DataFrame, arena: str):
     """Session rasters of one arena. Axes units are inches, y pointing down."""
@@ -151,11 +220,16 @@ def plot_arena(df: pd.DataFrame, arena: str):
         ax.text(-ANIMAL_PAD - ANIMAL_W / 2, (top + bottom) / 2, animal, ha='center',
                 va='center_baseline', fontsize=v.FS_TICK, fontweight='bold', clip_on=False)
 
-    for r in df.itertuples():
-        x = (r.position - 1) * SESSION_W + SESSION_GAP / 2
-        ax.add_patch(Rectangle((x, row_y[(r.animal, r.day)] - LINE_H / 2),
-                               SESSION_W - SESSION_GAP, LINE_H, edgecolor='none',
+    zero_days = df['zero_day'].astype(bool) if 'zero_day' in df else pd.Series(False, df.index)
+    bar_w = SESSION_W - SESSION_GAP
+    for r, zero in zip(df.itertuples(), zero_days):
+        x    = (r.position - 1) * SESSION_W + SESSION_GAP / 2
+        ytop = row_y[(r.animal, r.day)] - LINE_H / 2
+        ax.add_patch(Rectangle((x, ytop), bar_w, LINE_H, edgecolor='none',
                                facecolor=v.SESSION_COLORS[r.session_type]['face']))
+        if zero:   # second half of the session: zero field
+            ax.add_patch(Rectangle((x + bar_w / 2, ytop), bar_w / 2, LINE_H,
+                                   edgecolor='none', facecolor=ZERO_COLOR))
 
     ax.set_xticks([(i + 0.5) * SESSION_W for i in range(n_pos)])
     ax.set_xticklabels(range(1, n_pos + 1), fontsize=v.FS_TICK)
@@ -171,9 +245,14 @@ def plot_arena(df: pd.DataFrame, arena: str):
     # Key: the session types drawn, as lines of the raster's thickness
     present = set(df['session_type'])
     types   = [t for t in v.ARENA_SESSION_TYPES[arena] if t in present]
-    handles = [Line2D([], [], color=v.SESSION_COLORS[t]['face'], lw=LINE_H * 72 * 0.8,
-                      solid_capstyle='butt') for t in types]
-    fig.legend(handles, [v._label(t) for t in types], loc='center', ncol=len(types),
+    colors  = [v.SESSION_COLORS[t]['face'] for t in types]
+    labels  = [v._label(t) for t in types]
+    if zero_days.any():
+        colors.append(ZERO_COLOR)
+        labels.append(ZERO_LABEL)
+    handles = [Line2D([], [], color=c, lw=LINE_H * 72 * 0.8, solid_capstyle='butt')
+               for c in colors]
+    fig.legend(handles, labels, loc='center', ncol=len(handles),
                bbox_to_anchor=(centre, KEY_H / 2 / fig_h), fontsize=v.FS_LEGEND,
                frameon=False, handlelength=1.8, handletextpad=0.5, columnspacing=1.3)
     return fig
@@ -183,6 +262,8 @@ def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     print(f'Reading session folders in {DATA_ROOT}')
     df = collect_sessions(DATA_ROOT)
+    df = add_zero_field(df, DATA_ROOT)
+    report_zero_days(df)
     df.to_csv(os.path.join(OUTPUT_DIR, 'SessionSequence_Sessions.csv'), index=False)
 
     for arena in v.ARENA_TYPES:
