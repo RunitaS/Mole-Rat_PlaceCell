@@ -5,8 +5,9 @@ epoch table saved by an earlier run, so no .ncs file is re-read (v4-v6 share the
 loading, cleaning, theta estimation, ACG theta-epoch selection and acceleration).
 
 All logic is in ThetaVsAcc_v6.py (imported here; its pipeline is behind
-__main__): run_dunn_analyses smooths the time bins (speed, acceleration, theta;
-0.3 s Gaussian within unbroken runs), then runs the Dunn WLS, PC_bin / PC_cont
+__main__): run_dunn_analyses smooths the time bins (tva.SMOOTH_COLUMNS: speed
+and acceleration; theta unsmoothed since 19 Dec 2026; 0.3 s Gaussian within
+unbroken runs), then runs the Dunn WLS, PC_bin / PC_cont
 and the per-file figures on all epochs and on the Acc / Decel epochs.
 
 Input : ThetaVsAcc_v6's OUTPUT_PARQUET / ACG_EPOCHS_PARQUET if they exist, else

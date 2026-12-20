@@ -26,6 +26,11 @@ v14 changes of 17 Dec 2026 (user's choices):
     Mobile, the dB baseline and every figure use the smoothed values
     (unsmoothed: <column>_raw in the parquet). Before, only PC_bin / PC_cont
     were smoothed;
+  * (19 Dec 2026, user's choice) theta NOT smoothed any more: SMOOTH_COLUMNS =
+    ["Speed"], so the Dunn fit, PC_bin, PC_cont and every figure use the
+    unsmoothed Frequency / Power / PowerAbsdB against the smoothed speed; the
+    figure text follows SMOOTH_COLUMNS. StndAln_ThetaVsSpeed_v14_UnsmoothedTheta.py
+    redoes the figures and stats from the saved parquet;
   * PC_bin / PC_cont follow the regression's speed rules: in the fit if
     smoothed speed >= 4 cm/s (was > 1 cm/s), the regression's upper cut (none;
     was < 90 cm/s), the regression's open-ended 4 cm/s bins from 4 cm/s (were
@@ -1160,8 +1165,45 @@ SMOOTH_SIGMA_BINS = SMOOTH_S / BINSIZE         # sigma in time bins (1.2)
 # consecutive time bins further apart than this lie on two sides of a gap (the
 # bins are on a BINSIZE grid, so neighbours are exactly BINSIZE apart)
 GAP_TOL_S = 1.5 * BINSIZE
-SMOOTH_COLUMNS = ["Speed", "Frequency", "Power", "PowerAbsdB"]
-SMOOTH_TXT = (f"speed and theta Gaussian-smoothed (sigma {SMOOTH_S:g} s, within unbroken runs of time bins)")
+#SMOOTH_COLUMNS = ["Speed", "Frequency", "Power", "PowerAbsdB"]
+# 19 Dec 2026 (user's choice): theta is NOT smoothed any more -- only speed.
+# Dunn, PC_bin, PC_cont and every figure use the unsmoothed Frequency / Power /
+# PowerAbsdB of each 0.25 s time bin against the smoothed speed. The figure
+# text follows SMOOTH_COLUMNS (smooth_txt, speed_axis_label, theta_axis_label).
+SMOOTH_COLUMNS = ["Speed"]#, "Frequency", "Power", "PowerAbsdB"]
+THETA_COLUMNS = ("Frequency", "Power", "PowerAbsdB")
+# columns recomputed by smooth_time_bins from the (smoothed) base columns
+DERIVED_COLUMNS = ["PowerAbsdB", "Run", "Mobile", "PowerBaseline", "PowerdB", "PowerRel"]
+
+
+def speed_smoothed():
+    return "Speed" in SMOOTH_COLUMNS
+
+
+def theta_smoothed():
+    return any(c in SMOOTH_COLUMNS for c in THETA_COLUMNS)
+
+
+def smooth_txt():
+    """Figure / summary text saying what is smoothed (follows SMOOTH_COLUMNS)."""
+    parts = [n for n, on in (("speed", speed_smoothed()), ("theta", theta_smoothed())) if on]
+    if not parts:
+        return "speed and theta unsmoothed"
+    txt = f"{' and '.join(parts)} Gaussian-smoothed (sigma {SMOOTH_S:g} s, within unbroken runs of time bins)"
+    if not theta_smoothed():
+        txt += "; theta frequency and power unsmoothed"
+    return txt
+
+
+def speed_axis_label():
+    return ("Smoothed speed" if speed_smoothed() else "Speed") + " (cm s⁻¹)"
+
+
+def theta_axis_label(ylabel):
+    return f"Smoothed {ylabel[0].lower()}{ylabel[1:]}" if theta_smoothed() else ylabel
+
+
+SMOOTH_TXT = smooth_txt()   # kept for scripts that import it; figures call smooth_txt()
 
 
 def pc_run_index(t):
@@ -1181,15 +1223,35 @@ def pc_smooth_within_runs(x, runs, sigma=SMOOTH_SIGMA_BINS):
     return out
 
 
+def unsmoothed_time_bins(df):
+    """Smoothed time-bin rows (smooth_time_bins output) back to the unsmoothed
+    values: every <column> = <column>_raw, the _raw columns and DERIVED_COLUMNS
+    dropped. Rows without _raw columns are returned as they are."""
+    d = df.copy()
+    raw_cols = [c for c in d.columns if c.endswith("_raw")]
+    for c in raw_cols:
+        d[c[:-len("_raw")]] = d[c]
+    return d.drop(columns=raw_cols + [c for c in DERIVED_COLUMNS if c in d.columns])
+
+
 def smooth_time_bins(df):
     """The per-time-bin rows with SMOOTH_COLUMNS smoothed per file (Session)
     within unbroken runs (see the section header), the unsmoothed values in
     <column>_raw, the run label in Run, and Mobile / PowerdB / PowerRel
     recomputed from the smoothed values (add_normalized_power). Rows sorted by
-    Session and Time. Rows already smoothed (a Speed_raw column) are returned
-    unchanged, so every entry point can call this."""
-    if "Speed_raw" in df.columns:
-        return df
+    Session and Time. Rows already smoothed with the current SMOOTH_COLUMNS
+    (their <column>_raw set) are returned unchanged, so every entry point can
+    call this; rows smoothed with other columns (e.g. a parquet of the 17 Dec
+    2026 run, theta smoothed too) are put back to their unsmoothed values and
+    smoothed again (19 Dec 2026: before, any rows with Speed_raw were returned
+    unchanged, so such a parquet kept its smoothed theta)."""
+    raw_cols = [c for c in df.columns if c.endswith("_raw")]
+    if raw_cols:
+        if {c[:-len("_raw")] for c in raw_cols} == set(SMOOTH_COLUMNS) and "Run" in df.columns:
+            return df
+        df = unsmoothed_time_bins(df)
+    elif not SMOOTH_COLUMNS and "Run" in df.columns:
+        return df          # processed already with nothing smoothed (no _raw columns)
     d = add_absolute_power_db(df).sort_values(["Session", "Time"]).reset_index(drop=True)
     t_all = d["Time"].to_numpy(dtype=float)
     raw = {c: d[c].to_numpy(dtype=float) for c in SMOOTH_COLUMNS}
@@ -1640,8 +1702,8 @@ def plot_dunn_file(g, bins, fits, out_path=None, suptitle=None):
             ax.set_ylim(lo - pad, hi + pad)
             outside.append(f"{title} {int(((vals < lo - pad) | (vals > hi + pad)).sum())}")
         ax.set_xlim(0, x_max + 1)
-        ax.set_xlabel("Smoothed speed (cm s⁻¹)", fontsize=11)
-        ax.set_ylabel(f"Smoothed {ylabel[0].lower()}{ylabel[1:]}", fontsize=11)
+        ax.set_xlabel(speed_axis_label(), fontsize=11)
+        ax.set_ylabel(theta_axis_label(ylabel), fontsize=11)
         ax.spines[['top', 'right']].set_visible(False)
 
     f0 = fits.iloc[0]
@@ -1660,7 +1722,7 @@ def plot_dunn_file(g, bins, fits, out_path=None, suptitle=None):
     fit_txt += (f"  Blue: epochs in sparse bins (< {100 * DUNN_MIN_BIN_FRAC:g}% of the moving epochs), "
                 f"not in the fit: {', '.join(sparse_txt)}.")
     note = "\n".join([
-        f"0.25 s ACG theta epochs, {SMOOTH_TXT}.",
+        f"0.25 s ACG theta epochs, {smooth_txt()}.",
         fit_txt,
         f"Boxes: {DUNN_SPEED_BIN_WIDTH_CMS:g} cm/s speed bins from {DUNN_MIN_SPEED_CMS:g} cm/s (gray: all epochs "
         f"< {DUNN_MIN_SPEED_CMS:g} cm/s; blue: sparse, dropped); median, IQR, whiskers {DUNN_WHISKER_PCTILES[0]:g}th–"
@@ -1682,7 +1744,7 @@ def plot_dunn_file(g, bins, fits, out_path=None, suptitle=None):
 def dunn_summary_lines(summary):
     """Text summary (also printed) of dunn_summary."""
     lines = [f"Dunn et al. 2022 Fig. 3 method, per .ncs file: WLS (weights = epochs per bin) through the medians of "
-             f"{DUNN_SPEED_BIN_WIDTH_CMS:g} cm/s speed bins of the moving 0.25 s epochs, {SMOOTH_TXT} "
+             f"{DUNN_SPEED_BIN_WIDTH_CMS:g} cm/s speed bins of the moving 0.25 s epochs, {smooth_txt()} "
              f"(>= {DUNN_MIN_SPEED_CMS:g} cm/s; {dunn_upper_cut_text()}; bins with < "
              f"{100 * DUNN_MIN_BIN_FRAC:g}% of the file's moving epochs dropped); "
              f"significant if p < {DUNN_ALPHA:g}/k; >= {DUNN_MIN_FIT_BINS} bins to fit."]
@@ -1716,7 +1778,7 @@ def run_dunn_speed_theta(df, out_dir=None, plot_files=True, summary_dir=None):
     Returns (fits, bins, summary)."""
     out_dir = Path(out_dir) if out_dir is not None else DUNN_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
-    d = smooth_time_bins(df)      # smoothed speed and theta (no-op if already smoothed)
+    d = smooth_time_bins(df)      # SMOOTH_COLUMNS smoothed (no-op if already so)
     fits, bins = dunn_per_file(d)
     summary = dunn_summary(fits)
 
@@ -1898,8 +1960,8 @@ def draw_all_files_panel(ax, fit_ep, imm_ep, fits, col, ylabel, ylim, x_max, rng
             ax.axvline(xv, color='#707070', linestyle=':', linewidth=1, zorder=0)
     ax.set_xlim(0, x_max)
     ax.set_ylim(*ylim)
-    ax.set_xlabel("Smoothed speed (cm s⁻¹)", fontsize=11)
-    ax.set_ylabel(f"Smoothed {ylabel[0].lower()}{ylabel[1:]}", fontsize=11)
+    ax.set_xlabel(speed_axis_label(), fontsize=11)
+    ax.set_ylabel(theta_axis_label(ylabel), fontsize=11)
     ax.spines[['top', 'right']].set_visible(False)
     v = pd.concat([yi[col], yf[col]]).to_numpy(dtype=float)
     return int(((v < ylim[0]) | (v > ylim[1])).sum())
@@ -1950,12 +2012,12 @@ def _legend_and_text_below(fig, axes, legend, ncol, lines, fontsize=8.5, width=1
 
 def _all_files_method_lines(n_out):
     return [
-        (f"Points: 0.25 s ACG theta epochs, {SMOOTH_TXT}. Coloured: moving epochs in the fits "
+        (f"Points: 0.25 s ACG theta epochs, {smooth_txt()}. Coloured: moving epochs in the fits "
          f"(≥ {DUNN_MIN_SPEED_CMS:g} cm/s, "
          f"all speeds; x-axis to the {DUNN_ALL_XLIM_PCTILE:g}th percentile of moving speed), light colour of the "
          f"file's animal; gray: epochs < {DUNN_MIN_SPEED_CMS:g} cm/s."
          if DUNN_SPEED_UPPER_PCTILE is None else
-         f"Points: 0.25 s ACG theta epochs, {SMOOTH_TXT}. Coloured: moving epochs in the fits (≥ {DUNN_MIN_SPEED_CMS:g} cm/s and "
+         f"Points: 0.25 s ACG theta epochs, {smooth_txt()}. Coloured: moving epochs in the fits (≥ {DUNN_MIN_SPEED_CMS:g} cm/s and "
          f"≤ the file's {DUNN_SPEED_UPPER_PCTILE:g}th percentile of moving speed), light colour of the file's "
          f"animal; gray: epochs < {DUNN_MIN_SPEED_CMS:g} cm/s. Faster epochs not shown."),
         f"Lines: one per file, WLS (weights = epochs per bin) through the medians of its "
@@ -1974,7 +2036,7 @@ def _dunn_percent_lines():
         f"(Dunn et al. 2022 Fig. 3; bins from "
         f"{DUNN_MIN_SPEED_CMS:g} cm/s, {dunn_upper_cut_text()}; bins with < {100 * DUNN_MIN_BIN_FRAC:g}% of the "
         f"file's moving epochs dropped; files with < {DUNN_MIN_FIT_BINS} speed bins are not fitted; "
-        f"{SMOOTH_TXT}). A file is significant if its "
+        f"{smooth_txt()}). A file is significant if its "
         f"slope p < {DUNN_ALPHA:g} / k (k = fitted files of its recording);",
         "unit = file: every file counted on its own; sign = sign of the file's own slope.",
     ]
@@ -2911,9 +2973,9 @@ def save_pc_fits(fits, out_path):
 def pc_figure_spec(strategy):
     """dunn_figure_spec for the summary figures of 'bin' (PC_bin) or 'cont'
     (PC_cont) results."""
-    smooth = (f"Gaussian-smoothed (sigma {PC_SPEED_SMOOTH_S:g} s, within unbroken runs of 0.25 s ACG theta "
-              f"time bins)")
-    rng_txt = f"smoothed speed ≥ {PC_SPEED_MIN_CMS:g} cm/s, {dunn_upper_cut_text()}"
+    smooth = f"0.25 s ACG theta time bins, {smooth_txt()}"
+    spd = "smoothed speed" if speed_smoothed() else "speed"
+    rng_txt = f"{spd} ≥ {PC_SPEED_MIN_CMS:g} cm/s, {dunn_upper_cut_text()}"
     sig_txt = f"Black outline: file p < {PC_ALPHA:g} / k, k = fitted files of its recording."
     if strategy == "bin":
         fit_txt = (f"count-weighted least squares through the medians of its {PC_SPEED_BIN_CMS:g} cm/s speed bins "
@@ -2924,15 +2986,15 @@ def pc_figure_spec(strategy):
         names = dict(line_name="file weighted fit line", method_name="place-cell binned method, PC_bin",
                      short_name="Place-cell binned method (PC_bin)", slope_name="weighted-fit slope")
     else:
-        fit_txt = ("OLS line through its smoothed samples; p = Pearson r test of the samples (PlaceCell_Main_v22 "
+        fit_txt = ("OLS line through its samples; p = Pearson r test of the samples (PlaceCell_Main_v22 "
                    "time-domain speed score, no shuffle)")
         names = dict(line_name="file OLS line", method_name="place-cell continuous method, PC_cont",
                      short_name="Place-cell continuous method (PC_cont)", slope_name="Pearson-test")
 
     def all_files_lines(n_out):
         return [
-            f"Points: {smooth}, speed and theta smoothed alike. Coloured: in the fits ({rng_txt}), light colour of "
-            f"the file's animal; gray: smoothed speed < {PC_SPEED_MIN_CMS:g} cm/s, not in the fits.",
+            f"Points: {smooth}. Coloured: in the fits ({rng_txt}), light colour of "
+            f"the file's animal; gray: {spd} < {PC_SPEED_MIN_CMS:g} cm/s, not in the fits.",
             f"Lines: one per file, {fit_txt}; drawn over the file's fitted speed range. {sig_txt}",
             "Points outside the y-axis: " + ", ".join(n_out) + ".",
         ]
@@ -2956,8 +3018,8 @@ def pc_figure_spec(strategy):
         # PC_bin_fits.xlsx and the other figures
         spec["percent_measures"] = [m for m in PC_FIG_MEASURES if m[0] != "Power"]
         spec["percent_lines"] = percent_lines + [
-            "Theta power in dB re 1 µV² = 10·log10(power in µV²) of every 0.25 s time bin, then smoothed "
-            "(the Dunn et al. power scale)."]
+            "Theta power in dB re 1 µV² = 10·log10(power in µV²) of every 0.25 s time bin"
+            + (", then smoothed" if theta_smoothed() else "") + " (the Dunn et al. power scale)."]
     return spec
 
 
@@ -3237,15 +3299,14 @@ def plot_pc_bin_file(samp, pfits, suptitle=None):
             ax.set_ylim(lo - pad, hi + pad)
             outside.append(f"{title} {int(((vals < lo - pad) | (vals > hi + pad)).sum())}")
         ax.set_xlim(0, x_max + 1)
-        ax.set_xlabel("Smoothed speed (cm s⁻¹)", fontsize=11)
-        ax.set_ylabel(f"Smoothed {ylabel[0].lower()}{ylabel[1:]}", fontsize=11)
+        ax.set_xlabel(speed_axis_label(), fontsize=11)
+        ax.set_ylabel(theta_axis_label(ylabel), fontsize=11)
         ax.spines[["top", "right"]].set_visible(False)
 
     k_txt = (f"p < {PC_ALPHA:g}/k = {f0['alpha']:.3g} (k = {int(f0['k_files'])} fitted file(s) of the recording)"
              if np.isfinite(f0["alpha"]) else "no fitted file in the recording")
     note = "\n".join([
-        f"Points: 0.25 s ACG theta time bins; speed and each measure Gaussian-smoothed (sigma {PC_SPEED_SMOOTH_S:g} s "
-        f"= {PC_SMOOTH_SIGMA_BINS:g} bins, within unbroken runs). Black: speed ≥ {PC_SPEED_MIN_CMS:g} cm/s "
+        f"Points: 0.25 s ACG theta time bins; {smooth_txt()}. Black: speed ≥ {PC_SPEED_MIN_CMS:g} cm/s "
         f"({dunn_upper_cut_text()}), in the fit; gray: < {PC_SPEED_MIN_CMS:g} cm/s, not in the fit.",
         f"Orange: median ± IQR of each {PC_SPEED_BIN_CMS:g} cm/s bin from {PC_SPEED_MIN_CMS:g} cm/s (the "
         f"regression's bins), at the bin centre; blue: bins with < {100 * PC_SPEED_MIN_BIN_FRAC:g}% of the "
@@ -3305,7 +3366,7 @@ def plot_file_overview(g, dunn_bins, dunn_fits, out_path, pc_samp=None, pc_fits=
         images.append(_figure_image(plot_pc_bin_file(
             pc_samp, pc_fits,
             suptitle=f"Place-cell binned method (PC_bin): weighted fit through the medians of "
-                     f"{PC_SPEED_BIN_CMS:g} cm/s speed bins of the smoothed samples")))
+                     f"{PC_SPEED_BIN_CMS:g} cm/s speed bins of the samples")))
     if acg_ep is not None and len(acg_ep):
         images.append(_figure_image(plot_acg_file(
             acg_ep, suptitle="ACG theta epochs of this file (1 s epochs): frequency vs. normalised "
@@ -3322,7 +3383,7 @@ def run_per_file_figures(df, dunn_fits, dunn_bins, pc_fits_bin=None, pc_samples=
     sections are left out when their inputs are None."""
     out_dir = Path(out_dir) if out_dir is not None else DUNN_DIR / "PerFile"
     out_dir.mkdir(parents=True, exist_ok=True)
-    d = smooth_time_bins(df)      # smoothed speed and theta (no-op if already smoothed)
+    d = smooth_time_bins(df)      # SMOOTH_COLUMNS smoothed (no-op if already so)
     if sessions is not None:
         d = d[d["Session"].isin(sessions)]
 
@@ -3494,8 +3555,9 @@ def save_run_metadata(meta_dir=None):
         'time_bin_smoothing':       f'every analysis (Dunn, PC_bin, PC_cont, Mobile, dB baseline, figures): '
                                     f'{SMOOTH_COLUMNS} smoothed per file with pc._smooth_1d, sigma {SMOOTH_S} s '
                                     f'(= {SMOOTH_SIGMA_BINS:g} bins), within each unbroken run of time bins '
-                                    f'(gap > {GAP_TOL_S} s), never across a gap; PowerAbsdB smoothed as dB values; '
-                                    'unsmoothed values kept as <column>_raw (17 Dec 2026)',
+                                    f'(gap > {GAP_TOL_S} s), never across a gap; unsmoothed values kept as '
+                                    '<column>_raw (17 Dec 2026). 19 Dec 2026: theta (Frequency, Power, '
+                                    'PowerAbsdB) not smoothed unless in SMOOTH_COLUMNS',
         'pc_bin_test':              'median per speed bin (the regression\'s bins, sparse-bin rule and >= '
                                     'DUNN_MIN_FIT_BINS) vs bin centre, wls_linregress '
                                     '(weights = samples per bin): weighted Pearson r, slope t-test p',
@@ -3535,8 +3597,8 @@ if __name__ == "__main__":
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     save_run_metadata(META_DIR)
 
-    # speed and theta smoothed per file (every analysis), then Mobile, PowerdB,
-    # PowerRel from the smoothed values; unsmoothed values kept as <column>_raw
+    # SMOOTH_COLUMNS (speed only since 19 Dec 2026) smoothed per file, then
+    # Mobile, PowerdB, PowerRel; unsmoothed values kept as <column>_raw
     df = smooth_time_bins(process_root_directory(ROOT_DIR))
     df.to_parquet(OUTPUT_PARQUET, index=False)
     print(f'Saved {len(df)} rows -> {OUTPUT_PARQUET}')
